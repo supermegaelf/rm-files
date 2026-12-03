@@ -728,22 +728,6 @@
                             <p class="my-text-content" x-html="$t('guideContent.android.first.text')"></p>
                             <div class="d-flex flex-wrap gap-2">
                                 <a class="btn my-btn-primary"
-                                    href="https://play.google.com/store/apps/details?id=com.happproxy"
-                                    role="button" rel="noopener noreferrer" target="_blank">
-                                    <svg class="bi"><use href="#download"></use></svg>
-                                    <span class="fw-semibold" x-text="$t('downloadApp')">Скачать</span>
-                                </a>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="col">
-                        <div class="my-block-big h-100">
-                            <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.second.title')">
-                            </h5>
-                            <p class="my-text-content" x-html="$t('guideContent.android.second.text')"></p>
-                            <div class="d-flex flex-wrap gap-2">
-                                <a class="btn my-btn-primary"
                                     href="https://github.com/Happ-proxy/happ-android/releases/download/4.11.2/Happ.apk" role="button"
                                     rel="noopener noreferrer" target="_blank">
                                     <svg class="bi"><use href="#download"></use></svg>
@@ -755,8 +739,8 @@
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.third.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.android.third.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.second.title')"></h5>
+                            <p class="my-text-content" x-html="$t('guideContent.android.second.text')"></p>
                             <button class="btn my-btn-primary fw-semibold" @click="copySubscriptionLink" :disabled="isLinkCopied">
                                 <svg class="bi" x-show="!isLinkCopied"><use href="#clipboard"></use></svg>
                                 <svg class="bi" x-show="isLinkCopied"><use href="#check-lg"></use></svg>
@@ -767,16 +751,16 @@
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.fourth.title')">
+                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.third.title')">
                             </h5>
-                            <p class="my-text-content mb-0" x-html="$t('guideContent.android.fourth.text')"></p>
+                            <p class="my-text-content mb-0" x-html="$t('guideContent.android.third.text')"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.fifth.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.android.fifth.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.fourth.title')"></h5>
+                            <p class="my-text-content" x-html="$t('guideContent.android.fourth.text')"></p>
                             <a class="btn my-btn-primary" href="https://t.me/surf_vpn_info/196"
                                 role="button" rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#box-arrow-up-right"></use></svg>
@@ -1410,21 +1394,17 @@
                     android: {
                         first: {
                             title: 'Download app',
-                            text: `Click on button below to download app.`,
-                        },
-                        second: {
-                            title: 'Unable to download?',
                             text: `Click button below to download app from another source and install it manually.`,
                         },
-                        third: {
+                        second: {
                             title: 'Add subscription',
                             text: `- Click button below to copy subscription link.<br>- Open installed application and click <b>«Clipboard»</b>.`,
                         },
-                        fourth: {
+                        third: {
                             title: 'Enable VPN',
                             text: `Click big round button to enable VPN.`,
                         },
-                        fifth: {
+                        fourth: {
                             title: 'Not working?',
                             text: `Click button below to open tips for fixing connection error.`,
                         },
@@ -1582,21 +1562,17 @@
                     android: {
                         first: {
                             title: 'Скачайте приложение',
-                            text: `Нажмите кнопку ниже, чтобы скачать приложение.`,
-                        },
-                        second: {
-                            title: 'Не удалось скачать?',
                             text: `Нажмите кнопку ниже, чтобы скачать приложение из другого источника и установите его вручную.`,
                         },
-                        third: {
+                        second: {
                             title: 'Добавьте подписку',
                             text: `- Нажмите кнопку ниже, чтобы скопировать ссылку на подписку.<br>- Откройте установленное приложение и нажмите <b>«Из буфера»</b>.`,
                         },
-                        fourth: {
+                        third: {
                             title: 'Включите VPN',
                             text: `Нажмите большую круглую кнопку, чтобы включить VPN.`,
                         },
-                        fifth: {
+                        fourth: {
                             title: 'Не работает?',
                             text: `Нажмите кнопку ниже, чтобы открыть рекомендации по устранению ошибки подключения.`,
                         },
