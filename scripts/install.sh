@@ -2510,6 +2510,10 @@ services:
     container_name: remnawave-nginx
     hostname: remnawave-nginx
     restart: always
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
     volumes:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - /dev/shm:/dev/shm:rw
