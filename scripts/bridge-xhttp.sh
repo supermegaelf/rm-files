@@ -1004,7 +1004,9 @@ restore_exit() {
     domain=$(jq -er '.domain' <<< "$route") && ip=$(jq -er '.ip' <<< "$route") || return 1
     if [ ! -f "$dir/local-restored" ]; then
         print_node_command restore "$domain" "$ip"
+        echo
         read_input confirm "Is the previous node configuration restored? (y/n): " "$YELLOW"
+        echo
         [[ "$confirm" = y || "$confirm" = Y ]] && touch "$dir/local-restored" || return 1
     fi
     node_uuid=$(jq -er '.uuid' "$dir/node.json") &&
@@ -1090,7 +1092,7 @@ remove_owned_ufw_rule() {
     local rules
     rules=$(LC_ALL=C ufw show added) || return 1
     if grep -Fxq "$rule" <<< "$rules"; then
-        ufw --force delete "$@" || return 1
+        ufw --force delete "$@" > /dev/null || return 1
     fi
     rm -f -- "$marker"
 }
@@ -1098,7 +1100,7 @@ remove_owned_ufw_rule() {
 restore_bridge_firewall() {
     local ssh_port
     if [ -f "$DIR_BRIDGE/ufw.was-inactive" ]; then
-        ufw disable && rm -f -- "$DIR_BRIDGE/ufw.was-inactive" ||
+        ufw disable > /dev/null && rm -f -- "$DIR_BRIDGE/ufw.was-inactive" ||
             error "Failed to restore the previous UFW status"
     fi
     if [ -f "$DIR_BRIDGE/ssh-ufw.owned" ]; then
@@ -1148,9 +1150,14 @@ remove_bridge_services() {
     echo -e "${GREEN}${CHECK}${NC} HAProxy configuration restored"
     echo
     echo -e "${CYAN}${INFO}${NC} Cleaning up files..."
+    echo -e "${GRAY}  ${ARROW}${NC} Removing bridge files"
     if [ -f "$DIR_BRIDGE/containers.owned" ]; then
         if [ -f "$APP_DIR/docker-compose.yml" ]; then
-            (cd "$APP_DIR" && docker compose down) || error "Failed to remove bridge containers"
+            local output
+            if ! output=$( (cd "$APP_DIR" && docker compose down) 2>&1); then
+                [ -z "$output" ] || printf '%s\n' "$output"
+                error "Failed to remove bridge containers"
+            fi
         fi
         rm -f -- "$APP_DIR/docker-compose.yml" "$APP_DIR/nginx.conf" "$APP_DIR/.env-node" ||
             error "Failed to remove bridge files"
