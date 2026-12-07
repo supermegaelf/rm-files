@@ -1076,7 +1076,7 @@ remove_node() {
         return
     fi
 
-    echo -e "${CYAN}${INFO}${NC} Removing node $(basename "$dir")..."
+    echo -e "${CYAN}${INFO}${NC} Updating bridge..."
     echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
     profile=$(update_bridge_profile "$routes") && activate_bridge_inbounds "$profile" &&
         write_bridge_nginx "$routes" ||
