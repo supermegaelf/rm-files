@@ -124,10 +124,17 @@ input_panel_url() {
 }
 
 input_api_token() {
-    echo -ne "${CYAN}API token (e.g., eyJhbGciOi...): ${NC}"
-    IFS= read -rs API_TOKEN || error "Failed to read API token"
-    echo
-    [ -n "$API_TOKEN" ] || error "API token cannot be empty!"
+    while true; do
+        echo -ne "${CYAN}API token (e.g., eyJhbGciOi...): ${NC}"
+        if ! IFS= read -rs API_TOKEN; then
+            echo
+            error "Failed to read input"
+        fi
+        echo
+        [ -n "$API_TOKEN" ] && return 0
+        echo -e "${RED}${CROSS}${NC} API token cannot be empty!"
+        echo
+    done
 }
 
 input_node_domain() {
@@ -160,13 +167,13 @@ input_node_ip() {
 install_system_packages() {
     echo -e "${CYAN}${INFO}${NC} Installing system packages..."
     echo -e "${GRAY}  ${ARROW}${NC} Updating package lists"
-    apt-get update -y > /dev/null || error "Failed to update package list"
+    apt-get update -y > /dev/null 2>&1 || error "Failed to update package list"
     echo -e "${GRAY}  ${ARROW}${NC} Installing essential packages"
     apt-get install -y ca-certificates curl jq ufw certbot python3-certbot-dns-cloudflare \
-        > /dev/null || error "Failed to install required packages"
+        > /dev/null 2>&1 || error "Failed to install required packages"
     if [ ! -f "$DIR_BRIDGE/haproxy.before" ] && ! command -v haproxy >/dev/null 2>&1; then
         touch "$DIR_BRIDGE/haproxy.owned" || error "Failed to record HAProxy state"
-        apt-get install -y haproxy > /dev/null || error "Failed to install HAProxy"
+        apt-get install -y haproxy > /dev/null 2>&1 || error "Failed to install HAProxy"
     fi
     if ! command -v docker > /dev/null 2>&1; then
         local distro codename
@@ -178,11 +185,12 @@ install_system_packages() {
             chmod a+r /etc/apt/keyrings/docker.asc &&
             printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
                 "$(dpkg --print-architecture)" "$distro" "$codename" > /etc/apt/sources.list.d/docker.list &&
-            apt-get update > /dev/null &&
-            apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin > /dev/null ||
+            apt-get update > /dev/null 2>&1 &&
+            apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin > /dev/null 2>&1 ||
             error "Failed to install Docker"
     fi
-    systemctl enable --now docker && docker compose version > /dev/null || error "Docker Compose is not available"
+    systemctl enable --now docker > /dev/null 2>&1 && docker compose version > /dev/null ||
+        error "Docker Compose is not available"
     if [ ! -f "$DIR_BRIDGE/haproxy.before" ]; then
         if [ ! -f "$DIR_BRIDGE/haproxy.owned" ]; then
             if systemctl is-active --quiet haproxy; then
@@ -205,12 +213,12 @@ configure_bridge_firewall() {
     status=$(LC_ALL=C ufw status) || error "Failed to check UFW"
     rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
     if ! grep -Eq '^ufw allow 443/tcp([[:space:]]|$)' <<< "$rules"; then
-        touch "$DIR_BRIDGE/https-ufw.owned" && ufw allow 443/tcp comment 'HTTPS' ||
+        touch "$DIR_BRIDGE/https-ufw.owned" && ufw allow 443/tcp comment 'HTTPS' > /dev/null ||
             error "Failed to allow the bridge HTTPS port"
     fi
     if ! grep -Fq "from $PANEL_IP to any port 2222" <<< "$rules"; then
         touch "$DIR_BRIDGE/panel-ufw.owned" &&
-            ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Bridge XHTTP panel' ||
+            ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Bridge XHTTP panel' > /dev/null ||
             error "Failed to allow the panel IP"
     fi
     if [[ "$status" != 'Status: active'* ]]; then
@@ -219,10 +227,10 @@ configure_bridge_firewall() {
         [[ "$ssh_port" =~ ^[0-9]+$ ]] || error "Could not determine the SSH port for UFW"
         if ! grep -Eq "^ufw allow $ssh_port/tcp([[:space:]]|$)" <<< "$rules"; then
             state_file "$DIR_BRIDGE/ssh-ufw.owned" "$ssh_port" &&
-                ufw allow "$ssh_port/tcp" comment 'Bridge XHTTP SSH' ||
+                ufw allow "$ssh_port/tcp" comment 'Bridge XHTTP SSH' > /dev/null ||
                 error "Failed to allow SSH before enabling UFW"
         fi
-        touch "$DIR_BRIDGE/ufw.was-inactive" && ufw --force enable || error "Failed to enable UFW"
+        touch "$DIR_BRIDGE/ufw.was-inactive" && ufw --force enable > /dev/null || error "Failed to enable UFW"
     fi
 }
 
@@ -241,15 +249,16 @@ load_credentials() {
 }
 
 input_bridge_settings() {
-    if [ -s "$CREDS_FILE" ]; then
-        load_credentials
-        return
-    fi
     [ ! -e "$APP_DIR/docker-compose.yml" ] && [ ! -e "$APP_DIR/.env-node" ] &&
         [ ! -e "$APP_DIR/nginx.conf" ] && [ ! -e "$RENEW_HOOK" ] ||
         error "An existing Remnawave node or renewal hook is already configured on this server"
     input_panel_url
     input_api_token
+    input_node_domain
+    input_node_ip
+    get_bridge_ip
+
+    echo
     read_input PANEL_IP "Panel IP address: "
     read_input BRIDGE_DOMAIN "Bridge TLS domain (e.g., lab.example.com): "
     read_input CERT_DOMAIN "Certificate base domain (e.g., example.com): "
@@ -258,7 +267,6 @@ input_bridge_settings() {
         error "Invalid bridge or certificate domain"
     [[ "$BRIDGE_DOMAIN" = "$CERT_DOMAIN" || "${BRIDGE_DOMAIN#*.}" = "$CERT_DOMAIN" ]] ||
         error "The wildcard certificate must cover the bridge TLS domain"
-    get_bridge_ip
     save_credentials || error "Failed to save bridge credentials"
 }
 
@@ -524,11 +532,15 @@ EOF
 configure_certificate() {
     local cert_dir="/etc/letsencrypt/live/$CERT_DOMAIN"
     local credentials="$HOME/.secrets/certbot/cloudflare.ini"
+    local email output
     if [ -s "$cert_dir/fullchain.pem" ] && [ -s "$cert_dir/privkey.pem" ] &&
         openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkhost "$BRIDGE_DOMAIN" > /dev/null &&
         openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkend 0 > /dev/null; then
         return 0
     fi
+
+    echo
+    echo -e "${CYAN}${INFO}${NC} Issuing wildcard certificate..."
     if [ ! -s "$credentials" ]; then
         local token
         echo -ne "${CYAN}Cloudflare API token: ${NC}"
@@ -538,12 +550,16 @@ configure_certificate() {
         install -d -m 700 "$(dirname "$credentials")" &&
             printf 'dns_cloudflare_api_token = %s\n' "$token" > "$credentials" || return 1
     fi
-    local email
     read_input email "Cloudflare email: "
-    certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$credentials" \
+    echo -e "${GRAY}  ${ARROW}${NC} Requesting certificate"
+    if ! output=$(certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$credentials" \
         --dns-cloudflare-propagation-seconds 30 \
         -d "$CERT_DOMAIN" -d "*.$CERT_DOMAIN" \
-        --email "$email" --agree-tos --non-interactive --key-type ecdsa --elliptic-curve secp384r1
+        --email "$email" --agree-tos --non-interactive --key-type ecdsa --elliptic-curve secp384r1 2>&1); then
+        printf '%s\n' "$output"
+        return 1
+    fi
+    echo -e "${GREEN}${CHECK}${NC} Certificate issued"
 }
 
 configure_renewal() {
@@ -608,7 +624,8 @@ backend xhttp_bridge_backend
     timeout tunnel 1h
     server nginx_bridge 127.0.0.1:8443
 EOF
-    haproxy -c -f "$DIR_BRIDGE/haproxy.next" >/dev/null &&
+    echo -e "${GRAY}  ${ARROW}${NC} Validating configuration"
+    haproxy -c -f "$DIR_BRIDGE/haproxy.next" > /dev/null 2>&1 &&
         cp -- "$DIR_BRIDGE/haproxy.next" "$HAPROXY_CONF"
 }
 
@@ -828,16 +845,19 @@ check_xhttp_exit() (
 
 setup_exit() {
     local dir="$DIR_BRIDGE/nodes/$NODE_DOMAIN"
+    local operation="${1:-Preparing XHTTP bridge}"
     if [ -f "$dir/active" ]; then
         error "Node domain $NODE_DOMAIN is already configured"
     fi
+    echo -e "${CYAN}${INFO}${NC} ${operation}..."
     if [ ! -s "$dir/node.json" ]; then
         check_exit_https "$NODE_DOMAIN" "$NODE_IP" || error "The direct node HTTPS check failed"
+        echo -e "${GRAY}  ${ARROW}${NC} Fetching hosts"
         snapshot_exit "$dir"
     elif [ "$(jq -r '.ip' "$dir/node.json")" != "$NODE_IP" ]; then
         error "The selected IP differs from the saved node IP"
     fi
-    local exit_inbound service_uuid routes profile bridge_inbound node_uuid squad confirm
+    local exit_inbound service_uuid routes profile bridge_inbound node_uuid squad confirm output
     save_bridge_route "$dir" || error "Failed to save the bridge route"
     echo -e "${GRAY}  ${ARROW}${NC} Preparing the XHTTP exit profile"
     exit_inbound=$(ensure_exit_profile "$dir") || error "Failed to prepare the exit profile"
@@ -859,12 +879,21 @@ setup_exit() {
         local secret
         secret=$(api_read /api/keygen | jq -er '.secretKey | select(length > 0)') ||
             error "Failed to get the node Secret Key"
-        touch "$DIR_BRIDGE/containers.owned" && write_bridge_compose "$secret" &&
-            (cd "$APP_DIR" && docker compose config -q && docker compose up -d) &&
-            touch "$DIR_BRIDGE/containers" || error "Failed to start bridge services"
+        touch "$DIR_BRIDGE/containers.owned" && write_bridge_compose "$secret" ||
+            error "Failed to write Docker Compose configuration"
+        echo -e "${GRAY}  ${ARROW}${NC} Starting bridge services"
+        if ! output=$( (cd "$APP_DIR" && docker compose config -q && docker compose up -d) 2>&1); then
+            [ -z "$output" ] || printf '%s\n' "$output"
+            error "Failed to start bridge services"
+        fi
+        touch "$DIR_BRIDGE/containers" || error "Failed to save bridge service state"
     else
-        (cd "$APP_DIR" && docker compose exec -T remnawave-nginx nginx -t &&
-            docker compose exec -T remnawave-nginx nginx -s reload) || error "Failed to reload Nginx"
+        echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
+        if ! output=$( (cd "$APP_DIR" && docker compose exec -T remnawave-nginx nginx -t &&
+            docker compose exec -T remnawave-nginx nginx -s reload) 2>&1); then
+            [ -z "$output" ] || printf '%s\n' "$output"
+            error "Failed to reload Nginx"
+        fi
     fi
     wait_for_inbound "$(read_state "$DIR_BRIDGE/bridge-node")" "$bridge_inbound" ||
         error "The panel cannot reach the bridge inbound"
@@ -872,15 +901,23 @@ setup_exit() {
     node_uuid=$(jq -er '.uuid' "$dir/node.json") || error "Saved node UUID not found"
     assign_profile "$node_uuid" "$(read_state "$dir/exit-profile")" "$(jq -cn --arg id "$exit_inbound" '[$id]')" &&
         wait_for_inbound "$node_uuid" "$exit_inbound" || error "Failed to activate the exit profile"
+    echo -e "${GREEN}${CHECK}${NC} XHTTP bridge prepared"
+
     echo
     print_node_command configure "$NODE_DOMAIN" "$NODE_IP"
     read_input confirm "Is the node configuration applied? (y/n): " "$YELLOW"
     [[ "$confirm" = y || "$confirm" = Y ]] || error "Node setup is pending. Run this menu option again to continue."
+
+    echo
+    echo -e "${CYAN}${INFO}${NC} Checking XHTTP connection..."
+    echo -e "${GRAY}  ${ARROW}${NC} Checking HTTPS on the node"
     check_exit_https "$NODE_DOMAIN" "$NODE_IP" ||
         error "The bridge cannot reach the exit over HTTP/2 with a valid certificate"
     echo -e "${GRAY}  ${ARROW}${NC} Checking XHTTP traffic through the exit"
     check_xhttp_exit "$(jq -sc '.' "$dir/route.json")" ||
         error "XHTTP traffic check failed. See ${DIR_BRIDGE}/exit-check.log"
+    echo -e "${GREEN}${CHECK}${NC} XHTTP connection verified"
+
     echo
     update_panel_host "$dir" "$bridge_inbound" &&
         touch "$dir/active" || error "Failed to publish the bridge host"
@@ -902,7 +939,7 @@ install_bridge() {
     echo -e "${GRAY}  ${ARROW}${NC} Writing configuration"
     generate_haproxy_config || error "HAProxy configuration validation failed"
     echo -e "${GRAY}  ${ARROW}${NC} Enabling and starting HAProxy"
-    reload_haproxy && touch "$DIR_BRIDGE/haproxy.ready" || error "Failed to start HAProxy"
+    reload_haproxy > /dev/null 2>&1 && touch "$DIR_BRIDGE/haproxy.ready" || error "Failed to start HAProxy"
     echo -e "${GREEN}${CHECK}${NC} HAProxy configured"
     echo
     echo -e "${GREEN}Updating panel${NC}"
@@ -927,12 +964,11 @@ add_node() {
     input_node_ip
     echo -e "${CYAN}Bridge IP: ${WHITE}${BRIDGE_IP}${NC}"
     echo
-    echo -e "${CYAN}${INFO}${NC} Adding node..."
     if [ ! -f "$DIR_BRIDGE/haproxy.ready" ]; then
         install_bridge
         return
     fi
-    setup_exit
+    setup_exit 'Adding node'
     echo
     echo -e "${PURPLE}=============${NC}"
     echo -e "${GREEN}${CHECK}${NC} Node added"
@@ -1180,8 +1216,6 @@ main() {
                 echo
 
                 input_bridge_settings
-                input_node_domain
-                input_node_ip
 
                 install_bridge
                 ;;
