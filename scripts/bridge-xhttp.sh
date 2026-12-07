@@ -253,14 +253,13 @@ input_bridge_settings() {
         [ ! -e "$APP_DIR/nginx.conf" ] && [ ! -e "$RENEW_HOOK" ] ||
         error "An existing Remnawave node or renewal hook is already configured on this server"
     input_panel_url
+    read_input PANEL_IP "Panel IP address: "
+    validate_ip "$PANEL_IP" || error "Invalid panel IP"
     input_api_token
     input_node_domain
     input_node_ip
     get_bridge_ip
 
-    echo
-    read_input PANEL_IP "Panel IP address: "
-    validate_ip "$PANEL_IP" || error "Invalid panel IP"
     BRIDGE_DOMAIN="$NODE_DOMAIN"
     CERT_DOMAIN="$NODE_DOMAIN"
     save_credentials || error "Failed to save bridge credentials"
