@@ -47,14 +47,23 @@ validate_ip() {
 #========================
 
 error() {
-    echo -e "${RED}${CROSS}${NC} $1"
+    local message="$1"
+    if [ -n "${COMMAND_LOG:-}" ] &&
+        { printf '%s\n' "$message"; cat "$COMMAND_LOG"; } > "$DIR_BRIDGE/errors.log"; then
+        message="$message. See $DIR_BRIDGE/errors.log"
+    fi
+    echo -e "${RED}${CROSS}${NC} $message"
     exit 1
 }
 
 log_entry() {
-    mkdir -p "$DIR_BRIDGE/nodes" || error "Failed to create bridge directory"
+    mkdir -p "$DIR_BRIDGE/nodes" 2>/dev/null || error "Failed to create bridge directory"
     LOGFILE="$DIR_BRIDGE/rm-bridge-setup.log"
-    exec > >(tee -a "$LOGFILE") 2>&1
+    COMMAND_LOG=$(mktemp "$DIR_BRIDGE/.command-output.XXXXXX" 2>/dev/null) ||
+        error "Failed to create the command log"
+    trap 'rm -f -- "$COMMAND_LOG"' EXIT
+    exec 2>"$COMMAND_LOG"
+    exec > >(tee -a "$LOGFILE")
 }
 
 check_root() {
@@ -102,10 +111,9 @@ read_input() {
     local LC_ALL=C.UTF-8
 
     printf -v prompt '\001%b\002%s\001%b\002' "$prompt_color" "$prompt" "$NC"
-    if ! IFS= read -r -e -p "$prompt" input_value; then
+    if ! IFS= read -r -e -p "$prompt" input_value 2>&1; then
         echo
-        echo -e "${RED}${CROSS}${NC} Failed to read input"
-        exit 1
+        error "Failed to read input"
     fi
 
     input_value="${input_value#"${input_value%%[![:space:]]*}"}"
@@ -162,13 +170,13 @@ input_node_ip() {
 install_system_packages() {
     echo -e "${CYAN}${INFO}${NC} Installing system packages..."
     echo -e "${GRAY}  ${ARROW}${NC} Updating package lists"
-    apt-get update -y > /dev/null 2>&1 || error "Failed to update package list"
+    apt-get update -y >&2 || error "Failed to update package list"
     echo -e "${GRAY}  ${ARROW}${NC} Installing essential packages"
     apt-get install -y ca-certificates curl jq ufw certbot python3-certbot-dns-cloudflare \
-        > /dev/null 2>&1 || error "Failed to install required packages"
+        >&2 || error "Failed to install required packages"
     if [ ! -f "$DIR_BRIDGE/haproxy.before" ] && ! command -v haproxy >/dev/null 2>&1; then
         touch "$DIR_BRIDGE/haproxy.owned" || error "Failed to record HAProxy state"
-        apt-get install -y haproxy > /dev/null 2>&1 || error "Failed to install HAProxy"
+        apt-get install -y haproxy >&2 || error "Failed to install HAProxy"
     fi
     if ! command -v docker > /dev/null 2>&1; then
         local distro codename
@@ -180,11 +188,11 @@ install_system_packages() {
             chmod a+r /etc/apt/keyrings/docker.asc &&
             printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
                 "$(dpkg --print-architecture)" "$distro" "$codename" > /etc/apt/sources.list.d/docker.list &&
-            apt-get update > /dev/null 2>&1 &&
-            apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin > /dev/null 2>&1 ||
+            apt-get update >&2 &&
+            apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >&2 ||
             error "Failed to install Docker"
     fi
-    systemctl enable --now docker > /dev/null 2>&1 && docker compose version > /dev/null ||
+    systemctl enable --now docker >&2 && docker compose version >&2 ||
         error "Docker Compose is not available"
     if [ ! -f "$DIR_BRIDGE/haproxy.before" ]; then
         if [ ! -f "$DIR_BRIDGE/haproxy.owned" ]; then
@@ -208,12 +216,12 @@ configure_bridge_firewall() {
     status=$(LC_ALL=C ufw status) || error "Failed to check UFW"
     rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
     if ! grep -Eq '^ufw allow 443/tcp([[:space:]]|$)' <<< "$rules"; then
-        touch "$DIR_BRIDGE/https-ufw.owned" && ufw allow 443/tcp comment 'HTTPS' > /dev/null ||
+        touch "$DIR_BRIDGE/https-ufw.owned" && ufw allow 443/tcp comment 'HTTPS' >&2 ||
             error "Failed to allow the bridge HTTPS port"
     fi
     if ! grep -Fq "from $PANEL_IP to any port 2222" <<< "$rules"; then
         touch "$DIR_BRIDGE/panel-ufw.owned" &&
-            ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Bridge XHTTP panel' > /dev/null ||
+            ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Bridge XHTTP panel' >&2 ||
             error "Failed to allow the panel IP"
     fi
     if [[ "$status" != 'Status: active'* ]]; then
@@ -222,10 +230,10 @@ configure_bridge_firewall() {
         [[ "$ssh_port" =~ ^[0-9]+$ ]] || error "Could not determine the SSH port for UFW"
         if ! grep -Eq "^ufw allow $ssh_port/tcp([[:space:]]|$)" <<< "$rules"; then
             state_file "$DIR_BRIDGE/ssh-ufw.owned" "$ssh_port" &&
-                ufw allow "$ssh_port/tcp" comment 'Bridge XHTTP SSH' > /dev/null ||
+                ufw allow "$ssh_port/tcp" comment 'Bridge XHTTP SSH' >&2 ||
                 error "Failed to allow SSH before enabling UFW"
         fi
-        touch "$DIR_BRIDGE/ufw.was-inactive" && ufw --force enable > /dev/null || error "Failed to enable UFW"
+        touch "$DIR_BRIDGE/ufw.was-inactive" && ufw --force enable >&2 || error "Failed to enable UFW"
     fi
 }
 
@@ -333,7 +341,11 @@ delete_object() {
     status=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 25 --request DELETE \
         -H "Authorization: Bearer $API_TOKEN" \
         -H 'X-Remnawave-Client-Type: browser' "$PANEL_URL$path/$uuid") || return 1
-    [[ "$status" =~ ^2[0-9][0-9]$ || "$status" = 404 ]] && rm -f -- "$file"
+    if [[ ! "$status" =~ ^2[0-9][0-9]$ && "$status" != 404 ]]; then
+        printf 'DELETE %s returned HTTP %s\n' "$path" "$status" >&2
+        return 1
+    fi
+    rm -f -- "$file"
 }
 
 assign_profile() {
@@ -521,12 +533,8 @@ EOF
 }
 
 reload_bridge_nginx() {
-    local output
-    if ! output=$( (cd "$APP_DIR" && docker compose exec -T remnawave-nginx nginx -t &&
-        docker compose exec -T remnawave-nginx nginx -s reload) 2>&1); then
-        state_file "$DIR_BRIDGE/errors.log" "$output"
-        return 1
-    fi
+    (cd "$APP_DIR" && docker compose exec -T remnawave-nginx nginx -t &&
+        docker compose exec -T remnawave-nginx nginx -s reload) >&2
 }
 
 has_bridge_certificate() {
@@ -574,18 +582,14 @@ configure_certificate() {
         return 0
     fi
     if [ -z "${CERT_EMAIL:-}" ] || [ ! -s "$CERTBOT_CREDENTIALS" ]; then
-        state_file "$DIR_BRIDGE/errors.log" "Cloudflare credentials are missing."
+        printf '%s\n' 'Cloudflare credentials are missing.' >&2
         return 1
     fi
 
-    local output
-    if ! output=$(certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CERTBOT_CREDENTIALS" \
+    certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CERTBOT_CREDENTIALS" \
         --dns-cloudflare-propagation-seconds 30 \
         -d "$CERT_DOMAIN" -d "*.$CERT_DOMAIN" \
-        --email "$CERT_EMAIL" --agree-tos --non-interactive --key-type ecdsa --elliptic-curve secp384r1 2>&1); then
-        state_file "$DIR_BRIDGE/errors.log" "$output"
-        return 1
-    fi
+        --email "$CERT_EMAIL" --agree-tos --non-interactive --key-type ecdsa --elliptic-curve secp384r1 >&2
 }
 
 configure_renewal() {
@@ -651,7 +655,7 @@ backend xhttp_bridge_backend
     server nginx_bridge 127.0.0.1:8443
 EOF
     echo -e "${GRAY}  ${ARROW}${NC} Validating configuration"
-    haproxy -c -f "$DIR_BRIDGE/haproxy.next" > /dev/null 2>&1 &&
+    haproxy -c -f "$DIR_BRIDGE/haproxy.next" >&2 &&
         cp -- "$DIR_BRIDGE/haproxy.next" "$HAPROXY_CONF"
 }
 
@@ -661,7 +665,7 @@ reload_haproxy() {
     else
         systemctl enable --now haproxy
     fi
-}
+} >&2
 
 #=================
 # PANEL OPERATIONS
@@ -835,11 +839,9 @@ check_exit_https() {
 check_xhttp_exit() (
     local route="$1"
     local config listening probe_pid attempt trace
-    local error_log="$DIR_BRIDGE/errors.log"
-    : > "$error_log" || return 1
     listening=$(ss -H -ltn 'sport = :10999') || return 1
     if [ -n "$listening" ]; then
-        printf '%s\n' 'Port 10999 is already in use.' >> "$error_log"
+        printf '%s\n' 'Port 10999 is already in use.' >&2
         return 1
     fi
     config=$(generate_xray_config bridge "$route" "$(read_state "$DIR_BRIDGE/backend-vless")" |
@@ -857,13 +859,13 @@ check_xhttp_exit() (
         cat > "$probe_config" &&
             xray run -test -format json -c "$probe_config" >/dev/null &&
             timeout 20 xray run -format json -c "$probe_config"
-    ' <<< "$config" >> "$error_log" 2>&1 &
+    ' <<< "$config" >&2 &
     probe_pid=$!
     trap 'wait "$probe_pid" 2>/dev/null || true' EXIT
     for ((attempt=1; attempt<=10; attempt++)); do
         if [ -n "$(ss -H -ltn 'sport = :10999')" ]; then
             trace=$(curl -fsS --noproxy '' --proxy socks5h://127.0.0.1:10999 \
-                --connect-timeout 4 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>> "$error_log") &&
+                --connect-timeout 4 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace) &&
                 grep -Eq '^ip=([0-9]{1,3}\.){3}[0-9]{1,3}$' <<< "$trace"
             return $?
         fi
@@ -887,7 +889,7 @@ setup_exit() {
     elif [ "$(jq -r '.ip' "$dir/node.json")" != "$NODE_IP" ]; then
         error "The selected IP differs from the saved node IP"
     fi
-    local exit_inbound service_uuid routes profile bridge_inbound node_uuid squad confirm output
+    local exit_inbound service_uuid routes profile bridge_inbound node_uuid squad confirm
     save_bridge_route "$dir" || error "Failed to save the bridge route"
     echo -e "${GRAY}  ${ARROW}${NC} Preparing the XHTTP exit profile"
     exit_inbound=$(ensure_exit_profile "$dir") || error "Failed to prepare the exit profile"
@@ -912,14 +914,12 @@ setup_exit() {
         touch "$DIR_BRIDGE/containers.owned" && write_bridge_compose "$secret" ||
             error "Failed to write Docker Compose configuration"
         echo -e "${GRAY}  ${ARROW}${NC} Starting bridge services"
-        if ! output=$( (cd "$APP_DIR" && docker compose config -q && docker compose up -d) 2>&1); then
-            state_file "$DIR_BRIDGE/errors.log" "$output"
-            error "Failed to start bridge services. See $DIR_BRIDGE/errors.log"
-        fi
+        (cd "$APP_DIR" && docker compose config -q && docker compose up -d) >&2 ||
+            error "Failed to start bridge services"
         touch "$DIR_BRIDGE/containers" || error "Failed to save bridge service state"
     else
         echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
-        reload_bridge_nginx || error "Failed to reload Nginx. See $DIR_BRIDGE/errors.log"
+        reload_bridge_nginx || error "Failed to reload Nginx"
     fi
     wait_for_inbound "$(read_state "$DIR_BRIDGE/bridge-node")" "$bridge_inbound" ||
         error "The panel cannot reach the bridge inbound"
@@ -942,8 +942,7 @@ setup_exit() {
         error "The bridge cannot reach the exit over HTTP/2 with a valid certificate"
     echo -e "${GRAY}  ${ARROW}${NC} Checking XHTTP traffic through the exit"
     check_xhttp_exit "$(jq -sc '.' "$dir/route.json")" ||
-        error "XHTTP traffic check failed. See $DIR_BRIDGE/errors.log"
-    rm -f -- "$DIR_BRIDGE/errors.log" || error "Failed to remove the bridge error log"
+        error "XHTTP traffic check failed"
     echo -e "${GREEN}${CHECK}${NC} XHTTP connection verified"
 
     echo
@@ -959,7 +958,7 @@ install_bridge() {
     echo -e "${GREEN}===================${NC}"
     echo
     install_system_packages
-    configure_certificate || error "Failed to prepare the bridge certificate. See $DIR_BRIDGE/errors.log"
+    configure_certificate || error "Failed to prepare the bridge certificate"
     configure_renewal || error "Failed to configure certificate renewal"
     echo
     echo -e "${GREEN}Configuring bridge${NC}"
@@ -969,7 +968,7 @@ install_bridge() {
     echo -e "${GRAY}  ${ARROW}${NC} Writing configuration"
     generate_haproxy_config || error "HAProxy configuration validation failed"
     echo -e "${GRAY}  ${ARROW}${NC} Enabling and starting HAProxy"
-    reload_haproxy > /dev/null 2>&1 && touch "$DIR_BRIDGE/haproxy.ready" || error "Failed to start HAProxy"
+    reload_haproxy && touch "$DIR_BRIDGE/haproxy.ready" || error "Failed to start HAProxy"
     echo -e "${GREEN}${CHECK}${NC} HAProxy configured"
     echo
     echo -e "${GREEN}Updating panel${NC}"
@@ -1094,7 +1093,7 @@ remove_node() {
         write_bridge_nginx "$routes" ||
         error "Failed to update the remaining routes"
     echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
-    reload_bridge_nginx || error "Failed to reload Nginx. See $DIR_BRIDGE/errors.log"
+    reload_bridge_nginx || error "Failed to reload Nginx"
     rm -f -- "$DIR_BRIDGE/errors.log" "$DIR_BRIDGE/exit-check.log" ||
         error "Failed to remove the bridge error log"
     echo -e "${GREEN}${CHECK}${NC} Bridge configuration updated"
@@ -1115,7 +1114,7 @@ remove_owned_ufw_rule() {
     local rules
     rules=$(LC_ALL=C ufw show added) || return 1
     if grep -Fxq "$rule" <<< "$rules"; then
-        ufw --force delete "$@" > /dev/null || return 1
+        ufw --force delete "$@" >&2 || return 1
     fi
     rm -f -- "$marker"
 }
@@ -1123,7 +1122,7 @@ remove_owned_ufw_rule() {
 restore_bridge_firewall() {
     local ssh_port
     if [ -f "$DIR_BRIDGE/ufw.was-inactive" ]; then
-        ufw disable > /dev/null && rm -f -- "$DIR_BRIDGE/ufw.was-inactive" ||
+        ufw disable >&2 && rm -f -- "$DIR_BRIDGE/ufw.was-inactive" ||
             error "Failed to restore the previous UFW status"
     fi
     if [ -f "$DIR_BRIDGE/ssh-ufw.owned" ]; then
@@ -1156,17 +1155,17 @@ remove_bridge_services() {
             error "HAProxy configuration changed since setup"
         fi
         if [ -f "$DIR_BRIDGE/haproxy.owned" ]; then
-            systemctl disable --now haproxy && apt-get purge -y haproxy > /dev/null ||
+            systemctl disable --now haproxy >&2 && apt-get purge -y haproxy >&2 ||
                 error "Failed to remove HAProxy"
         else
             cp -- "$DIR_BRIDGE/haproxy.before" "$HAPROXY_CONF" || error "Failed to restore HAProxy configuration"
             if [ -f "$DIR_BRIDGE/haproxy.active" ]; then
                 reload_haproxy || error "Failed to reload HAProxy"
             else
-                systemctl stop haproxy || error "Failed to stop HAProxy"
+                systemctl stop haproxy >&2 || error "Failed to stop HAProxy"
             fi
             if [ ! -f "$DIR_BRIDGE/haproxy.enabled" ]; then
-                systemctl disable haproxy || error "Failed to restore HAProxy startup state"
+                systemctl disable haproxy >&2 || error "Failed to restore HAProxy startup state"
             fi
         fi
     fi
@@ -1176,11 +1175,7 @@ remove_bridge_services() {
     echo -e "${GRAY}  ${ARROW}${NC} Removing bridge files"
     if [ -f "$DIR_BRIDGE/containers.owned" ]; then
         if [ -f "$APP_DIR/docker-compose.yml" ]; then
-            local output
-            if ! output=$( (cd "$APP_DIR" && docker compose down) 2>&1); then
-                state_file "$DIR_BRIDGE/errors.log" "$output"
-                error "Failed to remove bridge containers. See $DIR_BRIDGE/errors.log"
-            fi
+            (cd "$APP_DIR" && docker compose down) >&2 || error "Failed to remove bridge containers"
         fi
         rm -f -- "$APP_DIR/docker-compose.yml" "$APP_DIR/nginx.conf" "$APP_DIR/.env-node" ||
             error "Failed to remove bridge files"
@@ -1220,12 +1215,14 @@ remove_bridge() {
 #==================
 
 main() {
-    exec < /dev/tty
+    if ! { exec < /dev/tty; } 2>/dev/null; then
+        error "Failed to open the terminal for input"
+    fi
     check_root
     [[ "${BRIDGE_XHTTP_REF:-main}" =~ ^[a-zA-Z0-9._/-]+$ ]] || error "Invalid script ref"
     umask 077
     log_entry
-    exec 9>"$DIR_BRIDGE/lock"
+    exec 9>"$DIR_BRIDGE/lock" || error "Failed to open the bridge lock file"
     flock -n 9 || error "Another bridge operation is running"
 
     show_main_menu

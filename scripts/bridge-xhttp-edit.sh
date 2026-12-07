@@ -28,21 +28,30 @@ NGINX_CONF="$APP_DIR/nginx.conf"
 #========================
 
 error() {
-    echo -e "${RED}${CROSS}${NC} $1"
+    local message="$1"
+    if [ -n "${COMMAND_LOG:-}" ] &&
+        { printf '%s\n' "$message"; cat "$COMMAND_LOG"; } > "$APP_DIR/bridge-xhttp-errors.log"; then
+        message="$message. See $APP_DIR/bridge-xhttp-errors.log"
+    fi
+    echo -e "${RED}${CROSS}${NC} $message"
     exit 1
 }
 
 check_node() {
     [ "$EUID" -eq 0 ] || error "Script must be run as root"
-    cd "$APP_DIR" || error "Remnawave node directory not found"
+    cd "$APP_DIR" 2>/dev/null || error "Remnawave node directory not found"
+    umask 077
+    COMMAND_LOG=$(mktemp "$APP_DIR/.bridge-xhttp-command-output.XXXXXX" 2>/dev/null) ||
+        error "Failed to create the command log"
+    trap 'rm -f -- "$COMMAND_LOG"' EXIT
+    exec 2>"$COMMAND_LOG"
     [ -s "$NGINX_CONF" ] || error "Nginx configuration not found"
     docker compose ps --status running --services |
         grep -Fxq remnawave-nginx || error "The remnawave-nginx service must be running"
     local ufw_status
     ufw_status=$(LC_ALL=C ufw status) || error "Failed to check UFW"
     [[ "$ufw_status" == 'Status: active'* ]] || error "UFW must be active"
-    umask 077
-    exec 9>"$APP_DIR/.bridge-xhttp-edit.lock"
+    exec 9>"$APP_DIR/.bridge-xhttp-edit.lock" || error "Failed to open the node lock file"
     flock -n 9 || error "Another node operation is running"
 }
 
@@ -92,9 +101,9 @@ EOF
 }
 
 reload_nginx() {
-    docker compose exec -T remnawave-nginx nginx -t > "$STATE_DIR/errors.log" 2>&1 &&
-        docker compose exec -T remnawave-nginx nginx -s reload >> "$STATE_DIR/errors.log" 2>&1
-}
+    docker compose exec -T remnawave-nginx nginx -t &&
+        docker compose exec -T remnawave-nginx nginx -s reload
+} >&2
 
 wait_for_port() {
     local expected="$1"
@@ -142,8 +151,8 @@ configure_node() {
 
     cert_path=$(awk '/^ *ssl_certificate "/ {sub(/\/fullchain.pem";.*/, "", $2); sub(/^"/, "", $2); print $2; exit}' "$NGINX_CONF")
     [[ "$cert_path" =~ ^/etc/nginx/ssl/[a-zA-Z0-9.-]+$ ]] || error "Could not identify the existing certificate"
-    docker compose exec -T remnawave-nginx test -s "$cert_path/fullchain.pem" &&
-        docker compose exec -T remnawave-nginx test -s "$cert_path/privkey.pem" ||
+    docker compose exec -T remnawave-nginx test -s "$cert_path/fullchain.pem" >&2 &&
+        docker compose exec -T remnawave-nginx test -s "$cert_path/privkey.pem" >&2 ||
         error "Certificate files not found in Nginx"
 
     rules=$(ufw show added) || error "Failed to read UFW rules"
@@ -166,18 +175,17 @@ configure_node() {
         error "Failed to generate Nginx configuration"
 
     echo -e "${GRAY}  ${ARROW}${NC} Restricting port 443 to the bridge"
-    ufw allow from "$bridge_ip" to any port 443 proto tcp comment 'Bridge XHTTP' > "$STATE_DIR/errors.log" 2>&1 &&
-        ufw --force delete allow 443/tcp >> "$STATE_DIR/errors.log" 2>&1 ||
-        error "Failed to update UFW. See $STATE_DIR/errors.log"
+    ufw allow from "$bridge_ip" to any port 443 proto tcp comment 'Bridge XHTTP' >&2 &&
+        ufw --force delete allow 443/tcp >&2 ||
+        error "Failed to update UFW"
 
     echo -e "${GRAY}  ${ARROW}${NC} Applying Nginx configuration"
     # Keep the inode used by the existing Docker bind mount.
     cat "$STATE_DIR/nginx.after" > "$NGINX_CONF" &&
         reload_nginx &&
         wait_for_port open ||
-        error "Failed to activate XHTTP. See $STATE_DIR/errors.log"
-    touch "$STATE_DIR/configured" && rm -f -- "$STATE_DIR/errors.log" ||
-        error "Failed to record node configuration"
+        error "Failed to activate XHTTP"
+    touch "$STATE_DIR/configured" || error "Failed to record node configuration"
     echo -e "${GREEN}${CHECK}${NC} XHTTP configured"
 }
 
@@ -190,6 +198,7 @@ restore_node() {
             ! grep -Fq 'location ^~ /xhttp-lab/' "$NGINX_CONF" &&
             grep -Fxq "$https_rule" <<< "$rules" &&
             ! grep -Fq "comment 'Bridge XHTTP'" <<< "$rules"; then
+            rm -f -- "$APP_DIR/bridge-xhttp-errors.log" || error "Failed to remove the node error log"
             echo -e "${GREEN}${CHECK}${NC} Node configuration is already restored"
             return 0
         fi
@@ -227,21 +236,21 @@ restore_node() {
     cat "$STATE_DIR/nginx.before" > "$NGINX_CONF" &&
         reload_nginx &&
         wait_for_port closed ||
-        error "Failed to restore Nginx. See $STATE_DIR/errors.log"
+        error "Failed to restore Nginx"
 
     echo -e "${GRAY}  ${ARROW}${NC} Restoring direct HTTPS access"
-    : > "$STATE_DIR/errors.log" || error "Failed to write the node error log"
     if grep -Fxq "$bridge_rule" <<< "$rules"; then
-        ufw --force delete allow from "$bridge_ip" to any port 443 proto tcp >> "$STATE_DIR/errors.log" 2>&1 ||
-            error "Failed to remove the bridge rule. See $STATE_DIR/errors.log"
+        ufw --force delete allow from "$bridge_ip" to any port 443 proto tcp >&2 ||
+            error "Failed to remove the bridge rule"
     fi
     if ! grep -Fxq "$https_rule" <<< "$rules"; then
-        ufw allow 443/tcp comment 'HTTPS' >> "$STATE_DIR/errors.log" 2>&1 ||
-            error "Failed to reopen port 443. See $STATE_DIR/errors.log"
+        ufw allow 443/tcp comment 'HTTPS' >&2 ||
+            error "Failed to reopen port 443"
     fi
     rm -f -- "$STATE_DIR/configured" "$STATE_DIR/domain" "$STATE_DIR/bridge-ip" \
         "$STATE_DIR/nginx.before" "$STATE_DIR/nginx.after" "$STATE_DIR/ufw.before" "$STATE_DIR/errors.log" &&
         rmdir "$STATE_DIR" || error "Failed to remove saved setup state"
+    rm -f -- "$APP_DIR/bridge-xhttp-errors.log" || error "Failed to remove the node error log"
     echo -e "${GREEN}${CHECK}${NC} Node configuration restored"
 }
 
