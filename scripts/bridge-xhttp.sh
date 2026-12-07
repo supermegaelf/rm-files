@@ -804,8 +804,7 @@ restore_panel_host() {
     )' "$dir/host.json") || return 1
     echo -e "${CYAN}${INFO}${NC} Restoring host in panel..."
     echo -e "${GRAY}  ${ARROW}${NC} Restoring address=$(jq -r '.address' <<< "$host"), sni=$(jq -r '.sni' <<< "$host")"
-    api_write PATCH /api/hosts "$host" > /dev/null || return 1
-    echo -e "${GREEN}${CHECK}${NC} Host restored"
+    api_write PATCH /api/hosts "$host" > /dev/null
 }
 
 #======================
@@ -1004,6 +1003,7 @@ add_node() {
 
 restore_exit() {
     local dir="$1"
+    local show_host_restored="${2:-true}"
     local route domain ip confirm node_uuid profile_uuid inbounds bridge_inbound exit_inbound squad
     route=$(cat "$dir/route.json") || return 1
     domain=$(jq -er '.domain' <<< "$route") && ip=$(jq -er '.ip' <<< "$route") || return 1
@@ -1021,6 +1021,9 @@ restore_exit() {
         wait_for_inbound "$node_uuid" "$(jq -r '.[0]' <<< "$inbounds")" &&
         check_exit_https "$domain" "$ip" &&
         restore_panel_host "$dir" || return 1
+    if [ "$show_host_restored" = true ]; then
+        echo -e "${GREEN}${CHECK}${NC} Host restored"
+    fi
 
     bridge_inbound=$(read_state "$dir/bridge-inbound")
     if [ -n "$bridge_inbound" ]; then
@@ -1065,7 +1068,7 @@ remove_node() {
     echo
     [[ "$selection" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$selection" -lt "$i" ] || error "Invalid selection"
     dir="${directories[$((selection - 1))]}"
-    restore_exit "$dir" || error "Node restoration did not complete"
+    restore_exit "$dir" false || error "Node restoration did not complete"
     local routes profile
     routes=$(list_routes) || error "Failed to read the remaining routes"
     echo
@@ -1076,11 +1079,16 @@ remove_node() {
         return
     fi
 
+    echo -e "${CYAN}${INFO}${NC} Updating bridge..."
+    echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
     profile=$(update_bridge_profile "$routes") && activate_bridge_inbounds "$profile" &&
         write_bridge_nginx "$routes" ||
         error "Failed to update the remaining routes"
+    echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
     reload_bridge_nginx || error "Failed to reload Nginx"
+    echo -e "${GREEN}${CHECK}${NC} Bridge configuration updated"
 
+    echo
     echo -e "${PURPLE}===============${NC}"
     echo -e "${GREEN}${CHECK}${NC} Node removed"
     echo -e "${PURPLE}===============${NC}"
