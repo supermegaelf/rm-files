@@ -754,7 +754,10 @@ update_panel_host() {
 restore_panel_host() {
     local dir="$1"
     local host
-    host=$(cat "$dir/host.json") || return 1
+    host=$(jq -ce 'del(
+        (.overrideSniFromAddress | select(. == null)),
+        (.keepSniBlank | select(. == null))
+    )' "$dir/host.json") || return 1
     echo -e "${CYAN}${INFO}${NC} Restoring host in panel..."
     echo -e "${GRAY}  ${ARROW}${NC} Restoring address=$(jq -r '.address' <<< "$host"), sni=$(jq -r '.sni' <<< "$host")"
     api_write PATCH /api/hosts "$host" > /dev/null || return 1
