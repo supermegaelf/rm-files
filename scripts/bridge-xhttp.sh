@@ -684,7 +684,8 @@ snapshot_exit() {
         [.[] | select(.inbound.configProfileInboundUuid == $inbound) |
          select(.address == $domain or .address == $ip or .sni == $domain)] |
         select(length == 1) | .[0] |
-        select(.port == 443 and .securityLayer == "DEFAULT" and .mapper == null)
+        select(.port == 443 and .securityLayer == "DEFAULT") |
+        select(.mapper == null or .mapper == {})
     ' <<< "$hosts") || error "Expected one matching direct Reality host"
     local access
     access=$(jq -ce --arg inbound "$inbound_uuid" \
