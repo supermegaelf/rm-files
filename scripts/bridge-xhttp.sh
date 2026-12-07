@@ -547,21 +547,26 @@ input_cloudflare_credentials() {
         echo
         read_input CERT_EMAIL "Cloudflare Email: "
     done
+    local api_key
     if [ -s "$CERTBOT_CREDENTIALS" ]; then
-        return 0
+        local saved_credentials
+        local old_key_pattern='^dns_cloudflare_api_token = ([[:xdigit:]]{37})$'
+        saved_credentials=$(< "$CERTBOT_CREDENTIALS") || return 1
+        # Recover a Global API Key saved in the token field by the previous installer.
+        [[ "$saved_credentials" =~ $old_key_pattern ]] || return 0
+        api_key="${BASH_REMATCH[1]}"
+    else
+        read_input api_key "Cloudflare API Key: " > /dev/tty 2>&1
+        while [[ ! "$api_key" =~ ^[a-zA-Z0-9_-]+$ ]]; do
+            echo -e "${RED}${CROSS}${NC} Invalid Cloudflare API Key!"
+            echo
+            read_input api_key "Cloudflare API Key: " > /dev/tty 2>&1
+        done
     fi
 
-    local token
-    read_input token "Cloudflare API Key: " > /dev/tty 2>&1
-    while [[ ! "$token" =~ ^[a-zA-Z0-9_-]+$ ]]; do
-        echo -e "${RED}${CROSS}${NC} Invalid Cloudflare API Key!"
-        echo
-        read_input token "Cloudflare API Key: " > /dev/tty 2>&1
-    done
     install -d -m 700 "$(dirname "$CERTBOT_CREDENTIALS")" &&
-        touch "$CERTBOT_CREDENTIALS" &&
-        chmod 600 "$CERTBOT_CREDENTIALS" &&
-        printf 'dns_cloudflare_api_token = %s\n' "$token" > "$CERTBOT_CREDENTIALS"
+        state_file "$CERTBOT_CREDENTIALS" "$(printf 'dns_cloudflare_email = %s\ndns_cloudflare_api_key = %s' "$CERT_EMAIL" "$api_key")" &&
+        chmod 600 "$CERTBOT_CREDENTIALS"
 }
 
 configure_certificate() {
