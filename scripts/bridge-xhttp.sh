@@ -905,6 +905,7 @@ setup_exit() {
 
     echo
     print_node_command configure "$NODE_DOMAIN" "$NODE_IP"
+    echo
     read_input confirm "Is the node configuration applied? (y/n): " "$YELLOW"
     [[ "$confirm" = y || "$confirm" = Y ]] || error "Node setup is pending. Run this menu option again to continue."
 
