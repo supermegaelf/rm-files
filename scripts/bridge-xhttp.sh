@@ -552,15 +552,11 @@ input_cloudflare_credentials() {
     fi
 
     local token
-    echo -ne "${CYAN}Cloudflare API Key: ${NC}"
-    IFS= read -rs token || return 1
-    echo
+    read_input token "Cloudflare API Key: " > /dev/tty 2>&1
     while [[ ! "$token" =~ ^[a-zA-Z0-9_-]+$ ]]; do
         echo -e "${RED}${CROSS}${NC} Invalid Cloudflare API Key!"
         echo
-        echo -ne "${CYAN}Cloudflare API Key: ${NC}"
-        IFS= read -rs token || return 1
-        echo
+        read_input token "Cloudflare API Key: " > /dev/tty 2>&1
     done
     install -d -m 700 "$(dirname "$CERTBOT_CREDENTIALS")" &&
         touch "$CERTBOT_CREDENTIALS" &&
