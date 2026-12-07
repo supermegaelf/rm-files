@@ -124,18 +124,13 @@ input_panel_url() {
 }
 
 input_api_token() {
-    while true; do
-        echo -ne "${CYAN}API token (e.g., eyJhbGciOi...): ${NC}"
-        if ! IFS= read -rs API_TOKEN; then
-            echo
-            error "Failed to read input"
-        fi
-        echo
-        [ -n "$API_TOKEN" ] && return 0
+    read_input API_TOKEN "API token (e.g., eyJhbGciOi...): "
+    while [[ -z "$API_TOKEN" ]]; do
         echo -e "${RED}${CROSS}${NC} API token cannot be empty!"
         echo
+        read_input API_TOKEN "API token (e.g., eyJhbGciOi...): "
     done
-}
+} > /dev/tty 2>&1
 
 input_node_domain() {
     read_input NODE_DOMAIN "Node self-steal domain (e.g., example.com): "
