@@ -525,6 +525,15 @@ services:
 EOF
 }
 
+reload_bridge_nginx() {
+    local output
+    if ! output=$( (cd "$APP_DIR" && docker compose exec -T remnawave-nginx nginx -t &&
+        docker compose exec -T remnawave-nginx nginx -s reload) 2>&1); then
+        [ -z "$output" ] || printf '%s\n' "$output"
+        return 1
+    fi
+}
+
 has_bridge_certificate() {
     local cert_dir="/etc/letsencrypt/live/$CERT_DOMAIN"
     [ -s "$cert_dir/fullchain.pem" ] && [ -s "$cert_dir/privkey.pem" ] &&
@@ -907,11 +916,7 @@ setup_exit() {
         touch "$DIR_BRIDGE/containers" || error "Failed to save bridge service state"
     else
         echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
-        if ! output=$( (cd "$APP_DIR" && docker compose exec -T remnawave-nginx nginx -t &&
-            docker compose exec -T remnawave-nginx nginx -s reload) 2>&1); then
-            [ -z "$output" ] || printf '%s\n' "$output"
-            error "Failed to reload Nginx"
-        fi
+        reload_bridge_nginx || error "Failed to reload Nginx"
     fi
     wait_for_inbound "$(read_state "$DIR_BRIDGE/bridge-node")" "$bridge_inbound" ||
         error "The panel cannot reach the bridge inbound"
@@ -1060,22 +1065,26 @@ remove_node() {
     echo
     [[ "$selection" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$selection" -lt "$i" ] || error "Invalid selection"
     dir="${directories[$((selection - 1))]}"
-    echo -e "${CYAN}${INFO}${NC} Removing node $(basename "$dir")..."
     restore_exit "$dir" || error "Node restoration did not complete"
     local routes profile
     routes=$(list_routes) || error "Failed to read the remaining routes"
+    echo
     if [ "$routes" = '[]' ]; then
         echo -e "${YELLOW}${WARNING}${NC} No nodes remaining, removing bridge"
         echo
         remove_bridge_services
         return
     fi
+
+    echo -e "${CYAN}${INFO}${NC} Removing node $(basename "$dir")..."
     echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
     profile=$(update_bridge_profile "$routes") && activate_bridge_inbounds "$profile" &&
-        write_bridge_nginx "$routes" &&
-        (cd "$APP_DIR" && docker compose exec -T remnawave-nginx nginx -t &&
-            docker compose exec -T remnawave-nginx nginx -s reload) ||
+        write_bridge_nginx "$routes" ||
         error "Failed to update the remaining routes"
+    echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
+    reload_bridge_nginx || error "Failed to reload Nginx"
+    echo -e "${GREEN}${CHECK}${NC} Bridge configuration updated"
+
     echo
     echo -e "${PURPLE}===============${NC}"
     echo -e "${GREEN}${CHECK}${NC} Node removed"
