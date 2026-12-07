@@ -260,13 +260,9 @@ input_bridge_settings() {
 
     echo
     read_input PANEL_IP "Panel IP address: "
-    read_input BRIDGE_DOMAIN "Bridge TLS domain (e.g., lab.example.com): "
-    read_input CERT_DOMAIN "Certificate base domain (e.g., example.com): "
     validate_ip "$PANEL_IP" || error "Invalid panel IP"
-    validate_domain "$BRIDGE_DOMAIN" && validate_domain "$CERT_DOMAIN" ||
-        error "Invalid bridge or certificate domain"
-    [[ "$BRIDGE_DOMAIN" = "$CERT_DOMAIN" || "${BRIDGE_DOMAIN#*.}" = "$CERT_DOMAIN" ]] ||
-        error "The wildcard certificate must cover the bridge TLS domain"
+    BRIDGE_DOMAIN="$NODE_DOMAIN"
+    CERT_DOMAIN="$NODE_DOMAIN"
     save_credentials || error "Failed to save bridge credentials"
 }
 
