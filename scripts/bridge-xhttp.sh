@@ -56,14 +56,12 @@ error() {
     exit 1
 }
 
-log_entry() {
+prepare_error_log() {
     mkdir -p "$DIR_BRIDGE/nodes" 2>/dev/null || error "Failed to create bridge directory"
-    LOGFILE="$DIR_BRIDGE/rm-bridge-setup.log"
     COMMAND_LOG=$(mktemp "$DIR_BRIDGE/.command-output.XXXXXX" 2>/dev/null) ||
         error "Failed to create the command log"
     trap 'rm -f -- "$COMMAND_LOG"' EXIT
     exec 2>"$COMMAND_LOG"
-    exec > >(tee -a "$LOGFILE")
 }
 
 check_root() {
@@ -138,7 +136,7 @@ input_api_token() {
         echo
         read_input API_TOKEN "API token (e.g., eyJhbGciOi...): "
     done
-} > /dev/tty 2>&1
+}
 
 input_node_domain() {
     read_input NODE_DOMAIN "Node self-steal domain (e.g., example.com): "
@@ -564,11 +562,11 @@ input_cloudflare_credentials() {
         [[ "$saved_credentials" =~ $old_key_pattern ]] || return 0
         api_key="${BASH_REMATCH[1]}"
     else
-        read_input api_key "Cloudflare API Key: " > /dev/tty 2>&1
+        read_input api_key "Cloudflare API Key: "
         while [[ ! "$api_key" =~ ^[a-zA-Z0-9_-]+$ ]]; do
             echo -e "${RED}${CROSS}${NC} Invalid Cloudflare API Key!"
             echo
-            read_input api_key "Cloudflare API Key: " > /dev/tty 2>&1
+            read_input api_key "Cloudflare API Key: "
         done
     fi
 
@@ -1221,7 +1219,7 @@ main() {
     check_root
     [[ "${BRIDGE_XHTTP_REF:-main}" =~ ^[a-zA-Z0-9._/-]+$ ]] || error "Invalid script ref"
     umask 077
-    log_entry
+    prepare_error_log
     exec 9>"$DIR_BRIDGE/lock" || error "Failed to open the bridge lock file"
     flock -n 9 || error "Another bridge operation is running"
 
@@ -1282,6 +1280,4 @@ main() {
 }
 
 main "$@"
-exec 1>&- 2>&-
-wait
 exit 0
