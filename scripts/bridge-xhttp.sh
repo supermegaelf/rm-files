@@ -802,7 +802,6 @@ restore_panel_host() {
         (.overrideSniFromAddress | select(. == null)),
         (.keepSniBlank | select(. == null))
     )' "$dir/host.json") || return 1
-    echo -e "${CYAN}${INFO}${NC} Restoring host in panel..."
     echo -e "${GRAY}  ${ARROW}${NC} Restoring address=$(jq -r '.address' <<< "$host"), sni=$(jq -r '.sni' <<< "$host")"
     api_write PATCH /api/hosts "$host" > /dev/null
 }
@@ -1003,7 +1002,7 @@ add_node() {
 
 restore_exit() {
     local dir="$1"
-    local show_host_restored="${2:-true}"
+    local block_title="${2:-}"
     local route domain ip confirm node_uuid profile_uuid inbounds bridge_inbound exit_inbound squad
     route=$(cat "$dir/route.json") || return 1
     domain=$(jq -er '.domain' <<< "$route") && ip=$(jq -er '.ip' <<< "$route") || return 1
@@ -1019,9 +1018,10 @@ restore_exit() {
         inbounds=$(jq -ce '.inbounds' "$dir/node.json") &&
         assign_profile "$node_uuid" "$profile_uuid" "$inbounds" &&
         wait_for_inbound "$node_uuid" "$(jq -r '.[0]' <<< "$inbounds")" &&
-        check_exit_https "$domain" "$ip" &&
-        restore_panel_host "$dir" || return 1
-    if [ "$show_host_restored" = true ]; then
+        check_exit_https "$domain" "$ip" || return 1
+    echo -e "${CYAN}${INFO}${NC} ${block_title:-Restoring host in panel}..."
+    restore_panel_host "$dir" || return 1
+    if [ -z "$block_title" ]; then
         echo -e "${GREEN}${CHECK}${NC} Host restored"
     fi
 
@@ -1068,18 +1068,21 @@ remove_node() {
     echo
     [[ "$selection" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$selection" -lt "$i" ] || error "Invalid selection"
     dir="${directories[$((selection - 1))]}"
-    restore_exit "$dir" false || error "Node restoration did not complete"
-    local routes profile
+    local routes profile block_title="Updating bridge"
+    if [ "${#directories[@]}" -eq 1 ]; then
+        block_title="Restoring node in panel"
+    fi
+    restore_exit "$dir" "$block_title" || error "Node restoration did not complete"
     routes=$(list_routes) || error "Failed to read the remaining routes"
-    echo
     if [ "$routes" = '[]' ]; then
+        echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
+        echo
         echo -e "${YELLOW}${WARNING}${NC} No nodes remaining, removing bridge"
         echo
         remove_bridge_services
         return
     fi
 
-    echo -e "${CYAN}${INFO}${NC} Updating bridge..."
     echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
     profile=$(update_bridge_profile "$routes") && activate_bridge_inbounds "$profile" &&
         write_bridge_nginx "$routes" ||
