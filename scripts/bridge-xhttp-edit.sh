@@ -92,8 +92,8 @@ EOF
 }
 
 reload_nginx() {
-    docker compose exec -T remnawave-nginx nginx -t &&
-        docker compose exec -T remnawave-nginx nginx -s reload
+    docker compose exec -T remnawave-nginx nginx -t > "$STATE_DIR/errors.log" 2>&1 &&
+        docker compose exec -T remnawave-nginx nginx -s reload >> "$STATE_DIR/errors.log" 2>&1
 }
 
 wait_for_port() {
@@ -166,17 +166,18 @@ configure_node() {
         error "Failed to generate Nginx configuration"
 
     echo -e "${GRAY}  ${ARROW}${NC} Restricting port 443 to the bridge"
-    ufw allow from "$bridge_ip" to any port 443 proto tcp comment 'Bridge XHTTP' &&
-        ufw --force delete allow 443/tcp ||
-        error "Failed to update UFW. Run Restore before retrying."
+    ufw allow from "$bridge_ip" to any port 443 proto tcp comment 'Bridge XHTTP' > "$STATE_DIR/errors.log" 2>&1 &&
+        ufw --force delete allow 443/tcp >> "$STATE_DIR/errors.log" 2>&1 ||
+        error "Failed to update UFW. See $STATE_DIR/errors.log"
 
     echo -e "${GRAY}  ${ARROW}${NC} Applying Nginx configuration"
     # Keep the inode used by the existing Docker bind mount.
     cat "$STATE_DIR/nginx.after" > "$NGINX_CONF" &&
         reload_nginx &&
         wait_for_port open ||
-        error "Failed to activate XHTTP. Run Restore before retrying."
-    touch "$STATE_DIR/configured" || error "Failed to record node configuration"
+        error "Failed to activate XHTTP. See $STATE_DIR/errors.log"
+    touch "$STATE_DIR/configured" && rm -f -- "$STATE_DIR/errors.log" ||
+        error "Failed to record node configuration"
     echo -e "${GREEN}${CHECK}${NC} XHTTP configured"
 }
 
@@ -226,18 +227,20 @@ restore_node() {
     cat "$STATE_DIR/nginx.before" > "$NGINX_CONF" &&
         reload_nginx &&
         wait_for_port closed ||
-        error "Failed to restore Nginx. The backup has been kept."
+        error "Failed to restore Nginx. See $STATE_DIR/errors.log"
 
     echo -e "${GRAY}  ${ARROW}${NC} Restoring direct HTTPS access"
+    : > "$STATE_DIR/errors.log" || error "Failed to write the node error log"
     if grep -Fxq "$bridge_rule" <<< "$rules"; then
-        ufw --force delete allow from "$bridge_ip" to any port 443 proto tcp ||
-            error "Failed to remove the bridge rule"
+        ufw --force delete allow from "$bridge_ip" to any port 443 proto tcp >> "$STATE_DIR/errors.log" 2>&1 ||
+            error "Failed to remove the bridge rule. See $STATE_DIR/errors.log"
     fi
     if ! grep -Fxq "$https_rule" <<< "$rules"; then
-        ufw allow 443/tcp comment 'HTTPS' || error "Failed to reopen port 443"
+        ufw allow 443/tcp comment 'HTTPS' >> "$STATE_DIR/errors.log" 2>&1 ||
+            error "Failed to reopen port 443. See $STATE_DIR/errors.log"
     fi
     rm -f -- "$STATE_DIR/configured" "$STATE_DIR/domain" "$STATE_DIR/bridge-ip" \
-        "$STATE_DIR/nginx.before" "$STATE_DIR/nginx.after" "$STATE_DIR/ufw.before" &&
+        "$STATE_DIR/nginx.before" "$STATE_DIR/nginx.after" "$STATE_DIR/ufw.before" "$STATE_DIR/errors.log" &&
         rmdir "$STATE_DIR" || error "Failed to remove saved setup state"
     echo -e "${GREEN}${CHECK}${NC} Node configuration restored"
 }

@@ -524,7 +524,7 @@ reload_bridge_nginx() {
     local output
     if ! output=$( (cd "$APP_DIR" && docker compose exec -T remnawave-nginx nginx -t &&
         docker compose exec -T remnawave-nginx nginx -s reload) 2>&1); then
-        [ -z "$output" ] || printf '%s\n' "$output"
+        state_file "$DIR_BRIDGE/errors.log" "$output"
         return 1
     fi
 }
@@ -573,14 +573,17 @@ configure_certificate() {
     if has_bridge_certificate; then
         return 0
     fi
-    [ -n "${CERT_EMAIL:-}" ] && [ -s "$CERTBOT_CREDENTIALS" ] || return 1
+    if [ -z "${CERT_EMAIL:-}" ] || [ ! -s "$CERTBOT_CREDENTIALS" ]; then
+        state_file "$DIR_BRIDGE/errors.log" "Cloudflare credentials are missing."
+        return 1
+    fi
 
     local output
     if ! output=$(certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CERTBOT_CREDENTIALS" \
         --dns-cloudflare-propagation-seconds 30 \
         -d "$CERT_DOMAIN" -d "*.$CERT_DOMAIN" \
         --email "$CERT_EMAIL" --agree-tos --non-interactive --key-type ecdsa --elliptic-curve secp384r1 2>&1); then
-        printf '%s\n' "$output"
+        state_file "$DIR_BRIDGE/errors.log" "$output"
         return 1
     fi
 }
@@ -832,8 +835,13 @@ check_exit_https() {
 check_xhttp_exit() (
     local route="$1"
     local config listening probe_pid attempt trace
+    local error_log="$DIR_BRIDGE/errors.log"
+    : > "$error_log" || return 1
     listening=$(ss -H -ltn 'sport = :10999') || return 1
-    [ -z "$listening" ] || return 1
+    if [ -n "$listening" ]; then
+        printf '%s\n' 'Port 10999 is already in use.' >> "$error_log"
+        return 1
+    fi
     config=$(generate_xray_config bridge "$route" "$(read_state "$DIR_BRIDGE/backend-vless")" |
         jq -ce '
             .inbounds = [{tag:"PROBE",listen:"127.0.0.1",port:10999,protocol:"socks",
@@ -849,13 +857,13 @@ check_xhttp_exit() (
         cat > "$probe_config" &&
             xray run -test -format json -c "$probe_config" >/dev/null &&
             timeout 20 xray run -format json -c "$probe_config"
-    ' <<< "$config" > "$DIR_BRIDGE/exit-check.log" 2>&1 &
+    ' <<< "$config" >> "$error_log" 2>&1 &
     probe_pid=$!
     trap 'wait "$probe_pid" 2>/dev/null || true' EXIT
     for ((attempt=1; attempt<=10; attempt++)); do
         if [ -n "$(ss -H -ltn 'sport = :10999')" ]; then
             trace=$(curl -fsS --noproxy '' --proxy socks5h://127.0.0.1:10999 \
-                --connect-timeout 4 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace) &&
+                --connect-timeout 4 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace 2>> "$error_log") &&
                 grep -Eq '^ip=([0-9]{1,3}\.){3}[0-9]{1,3}$' <<< "$trace"
             return $?
         fi
@@ -905,13 +913,13 @@ setup_exit() {
             error "Failed to write Docker Compose configuration"
         echo -e "${GRAY}  ${ARROW}${NC} Starting bridge services"
         if ! output=$( (cd "$APP_DIR" && docker compose config -q && docker compose up -d) 2>&1); then
-            [ -z "$output" ] || printf '%s\n' "$output"
-            error "Failed to start bridge services"
+            state_file "$DIR_BRIDGE/errors.log" "$output"
+            error "Failed to start bridge services. See $DIR_BRIDGE/errors.log"
         fi
         touch "$DIR_BRIDGE/containers" || error "Failed to save bridge service state"
     else
         echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
-        reload_bridge_nginx || error "Failed to reload Nginx"
+        reload_bridge_nginx || error "Failed to reload Nginx. See $DIR_BRIDGE/errors.log"
     fi
     wait_for_inbound "$(read_state "$DIR_BRIDGE/bridge-node")" "$bridge_inbound" ||
         error "The panel cannot reach the bridge inbound"
@@ -934,7 +942,8 @@ setup_exit() {
         error "The bridge cannot reach the exit over HTTP/2 with a valid certificate"
     echo -e "${GRAY}  ${ARROW}${NC} Checking XHTTP traffic through the exit"
     check_xhttp_exit "$(jq -sc '.' "$dir/route.json")" ||
-        error "XHTTP traffic check failed. See ${DIR_BRIDGE}/exit-check.log"
+        error "XHTTP traffic check failed. See $DIR_BRIDGE/errors.log"
+    rm -f -- "$DIR_BRIDGE/errors.log" || error "Failed to remove the bridge error log"
     echo -e "${GREEN}${CHECK}${NC} XHTTP connection verified"
 
     echo
@@ -950,7 +959,7 @@ install_bridge() {
     echo -e "${GREEN}===================${NC}"
     echo
     install_system_packages
-    configure_certificate || error "Failed to prepare the bridge certificate"
+    configure_certificate || error "Failed to prepare the bridge certificate. See $DIR_BRIDGE/errors.log"
     configure_renewal || error "Failed to configure certificate renewal"
     echo
     echo -e "${GREEN}Configuring bridge${NC}"
@@ -1085,7 +1094,9 @@ remove_node() {
         write_bridge_nginx "$routes" ||
         error "Failed to update the remaining routes"
     echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
-    reload_bridge_nginx || error "Failed to reload Nginx"
+    reload_bridge_nginx || error "Failed to reload Nginx. See $DIR_BRIDGE/errors.log"
+    rm -f -- "$DIR_BRIDGE/errors.log" "$DIR_BRIDGE/exit-check.log" ||
+        error "Failed to remove the bridge error log"
     echo -e "${GREEN}${CHECK}${NC} Bridge configuration updated"
 
     echo
@@ -1167,8 +1178,8 @@ remove_bridge_services() {
         if [ -f "$APP_DIR/docker-compose.yml" ]; then
             local output
             if ! output=$( (cd "$APP_DIR" && docker compose down) 2>&1); then
-                [ -z "$output" ] || printf '%s\n' "$output"
-                error "Failed to remove bridge containers"
+                state_file "$DIR_BRIDGE/errors.log" "$output"
+                error "Failed to remove bridge containers. See $DIR_BRIDGE/errors.log"
             fi
         fi
         rm -f -- "$APP_DIR/docker-compose.yml" "$APP_DIR/nginx.conf" "$APP_DIR/.env-node" ||
@@ -1180,7 +1191,7 @@ remove_bridge_services() {
     restore_bridge_firewall
     rm -f -- "$CREDS_FILE" "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
         "$DIR_BRIDGE"/haproxy.{before,base,next,owned,active,enabled,ready} "$DIR_BRIDGE/nginx.next" \
-        "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/exit-check.log" ||
+        "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/exit-check.log" "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove bridge state"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
     echo
