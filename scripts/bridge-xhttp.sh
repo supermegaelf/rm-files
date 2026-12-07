@@ -274,6 +274,7 @@ input_bridge_settings() {
 APP_DIR="/opt/remnanode"
 HAPROXY_CONF="/etc/haproxy/haproxy.cfg"
 NODE_VERSION="3.2.2"
+CERTBOT_CREDENTIALS="$HOME/.secrets/certbot/cloudflare.ini"
 RENEW_HOOK="/etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge"
 EDITOR_URL="https://raw.githubusercontent.com/supermegaelf/rm-files/${BRIDGE_XHTTP_REF:-main}/scripts/bridge-xhttp-edit.sh"
 
@@ -525,37 +526,59 @@ services:
 EOF
 }
 
-configure_certificate() {
+has_bridge_certificate() {
     local cert_dir="/etc/letsencrypt/live/$CERT_DOMAIN"
-    local credentials="$HOME/.secrets/certbot/cloudflare.ini"
-    local email output
-    if [ -s "$cert_dir/fullchain.pem" ] && [ -s "$cert_dir/privkey.pem" ] &&
+    [ -s "$cert_dir/fullchain.pem" ] && [ -s "$cert_dir/privkey.pem" ] &&
         openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkhost "$BRIDGE_DOMAIN" > /dev/null &&
-        openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkend 0 > /dev/null; then
+        openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkend 0 > /dev/null
+}
+
+input_cloudflare_credentials() {
+    if has_bridge_certificate; then
         return 0
     fi
 
+    read_input CERT_EMAIL "Cloudflare Email: "
+    while [ -z "$CERT_EMAIL" ]; do
+        echo -e "${RED}${CROSS}${NC} Cloudflare Email cannot be empty!"
+        echo
+        read_input CERT_EMAIL "Cloudflare Email: "
+    done
+    if [ -s "$CERTBOT_CREDENTIALS" ]; then
+        return 0
+    fi
+
+    local token
+    echo -ne "${CYAN}Cloudflare API Key: ${NC}"
+    IFS= read -rs token || return 1
     echo
-    echo -e "${CYAN}${INFO}${NC} Issuing wildcard certificate..."
-    if [ ! -s "$credentials" ]; then
-        local token
-        echo -ne "${CYAN}Cloudflare API token: ${NC}"
+    while [[ ! "$token" =~ ^[a-zA-Z0-9_-]+$ ]]; do
+        echo -e "${RED}${CROSS}${NC} Invalid Cloudflare API Key!"
+        echo
+        echo -ne "${CYAN}Cloudflare API Key: ${NC}"
         IFS= read -rs token || return 1
         echo
-        [[ "$token" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
-        install -d -m 700 "$(dirname "$credentials")" &&
-            printf 'dns_cloudflare_api_token = %s\n' "$token" > "$credentials" || return 1
+    done
+    install -d -m 700 "$(dirname "$CERTBOT_CREDENTIALS")" &&
+        touch "$CERTBOT_CREDENTIALS" &&
+        chmod 600 "$CERTBOT_CREDENTIALS" &&
+        printf 'dns_cloudflare_api_token = %s\n' "$token" > "$CERTBOT_CREDENTIALS"
+}
+
+configure_certificate() {
+    if has_bridge_certificate; then
+        return 0
     fi
-    read_input email "Cloudflare email: "
-    echo -e "${GRAY}  ${ARROW}${NC} Requesting certificate"
-    if ! output=$(certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$credentials" \
+    [ -n "${CERT_EMAIL:-}" ] && [ -s "$CERTBOT_CREDENTIALS" ] || return 1
+
+    local output
+    if ! output=$(certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CERTBOT_CREDENTIALS" \
         --dns-cloudflare-propagation-seconds 30 \
         -d "$CERT_DOMAIN" -d "*.$CERT_DOMAIN" \
-        --email "$email" --agree-tos --non-interactive --key-type ecdsa --elliptic-curve secp384r1 2>&1); then
+        --email "$CERT_EMAIL" --agree-tos --non-interactive --key-type ecdsa --elliptic-curve secp384r1 2>&1); then
         printf '%s\n' "$output"
         return 1
     fi
-    echo -e "${GREEN}${CHECK}${NC} Certificate issued"
 }
 
 configure_renewal() {
@@ -921,6 +944,8 @@ setup_exit() {
 }
 
 install_bridge() {
+    input_cloudflare_credentials || error "Failed to read Cloudflare credentials"
+
     echo
     echo -e "${GREEN}Installing packages${NC}"
     echo -e "${GREEN}===================${NC}"
