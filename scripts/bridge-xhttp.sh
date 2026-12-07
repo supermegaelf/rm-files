@@ -196,25 +196,34 @@ install_system_packages() {
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring UFW firewall"
+    configure_bridge_firewall
+    echo -e "${GREEN}${CHECK}${NC} System packages configured"
+}
+
+configure_bridge_firewall() {
     local status rules
     status=$(LC_ALL=C ufw status) || error "Failed to check UFW"
-    rules=$(ufw show added) || error "Failed to read UFW rules"
+    rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
     if ! grep -Eq '^ufw allow 443/tcp([[:space:]]|$)' <<< "$rules"; then
-        ufw allow 443/tcp comment 'HTTPS' && touch "$DIR_BRIDGE/https-ufw.owned" ||
+        touch "$DIR_BRIDGE/https-ufw.owned" && ufw allow 443/tcp comment 'HTTPS' ||
             error "Failed to allow the bridge HTTPS port"
     fi
     if ! grep -Fq "from $PANEL_IP to any port 2222" <<< "$rules"; then
-        ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Bridge XHTTP panel' ||
+        touch "$DIR_BRIDGE/panel-ufw.owned" &&
+            ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Bridge XHTTP panel' ||
             error "Failed to allow the panel IP"
-        touch "$DIR_BRIDGE/panel-ufw.owned" || error "Failed to save the firewall state"
     fi
     if [[ "$status" != 'Status: active'* ]]; then
         local ssh_port
         ssh_port=$(sshd -T | awk '$1 == "port" { print $2; exit }')
         [[ "$ssh_port" =~ ^[0-9]+$ ]] || error "Could not determine the SSH port for UFW"
-        ufw allow "$ssh_port/tcp" comment 'SSH' && ufw --force enable || error "Failed to enable UFW"
+        if ! grep -Eq "^ufw allow $ssh_port/tcp([[:space:]]|$)" <<< "$rules"; then
+            state_file "$DIR_BRIDGE/ssh-ufw.owned" "$ssh_port" &&
+                ufw allow "$ssh_port/tcp" comment 'Bridge XHTTP SSH' ||
+                error "Failed to allow SSH before enabling UFW"
+        fi
+        touch "$DIR_BRIDGE/ufw.was-inactive" && ufw --force enable || error "Failed to enable UFW"
     fi
-    echo -e "${GREEN}${CHECK}${NC} System packages configured"
 }
 
 save_credentials() {
@@ -1012,6 +1021,41 @@ remove_node() {
     echo
 }
 
+remove_owned_ufw_rule() {
+    local marker="$1"
+    local rule="$2"
+    shift 2
+    [ -f "$marker" ] || return 0
+
+    local rules
+    rules=$(LC_ALL=C ufw show added) || return 1
+    if grep -Fxq "$rule" <<< "$rules"; then
+        ufw --force delete "$@" || return 1
+    fi
+    rm -f -- "$marker"
+}
+
+restore_bridge_firewall() {
+    local ssh_port
+    if [ -f "$DIR_BRIDGE/ufw.was-inactive" ]; then
+        ufw disable && rm -f -- "$DIR_BRIDGE/ufw.was-inactive" ||
+            error "Failed to restore the previous UFW status"
+    fi
+    if [ -f "$DIR_BRIDGE/ssh-ufw.owned" ]; then
+        ssh_port=$(read_state "$DIR_BRIDGE/ssh-ufw.owned")
+        remove_owned_ufw_rule "$DIR_BRIDGE/ssh-ufw.owned" \
+            "ufw allow $ssh_port/tcp comment 'Bridge XHTTP SSH'" allow "$ssh_port/tcp" ||
+            error "Failed to remove the bridge SSH firewall rule"
+    fi
+    remove_owned_ufw_rule "$DIR_BRIDGE/panel-ufw.owned" \
+        "ufw allow from $PANEL_IP to any port 2222 proto tcp comment 'Bridge XHTTP panel'" \
+        allow from "$PANEL_IP" to any port 2222 proto tcp ||
+        error "Failed to remove the bridge management firewall rule"
+    remove_owned_ufw_rule "$DIR_BRIDGE/https-ufw.owned" \
+        "ufw allow 443/tcp comment 'HTTPS'" allow 443/tcp ||
+        error "Failed to remove the HTTPS firewall rule"
+}
+
 remove_bridge_services() {
     delete_object /api/nodes "$DIR_BRIDGE/bridge-node" &&
         delete_object /api/config-profiles "$DIR_BRIDGE/bridge-profile" &&
@@ -1054,18 +1098,10 @@ remove_bridge_services() {
     if [ -f "$DIR_BRIDGE/renewal.owned" ]; then
         rm -f -- "$RENEW_HOOK" || error "Failed to remove the renewal hook"
     fi
-    if [ -f "$DIR_BRIDGE/panel-ufw.owned" ]; then
-        ufw --force delete allow from "$PANEL_IP" to any port 2222 proto tcp ||
-            error "Failed to remove the bridge management firewall rule"
-        rm -f -- "$DIR_BRIDGE/panel-ufw.owned" || error "Failed to clear firewall setup state"
-    fi
-    if [ -f "$DIR_BRIDGE/https-ufw.owned" ]; then
-        ufw --force delete allow 443/tcp || error "Failed to remove the HTTPS firewall rule"
-        rm -f -- "$DIR_BRIDGE/https-ufw.owned" || error "Failed to clear firewall setup state"
-    fi
+    restore_bridge_firewall
     rm -f -- "$CREDS_FILE" "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
         "$DIR_BRIDGE"/haproxy.{before,base,next,owned,active,enabled,ready} "$DIR_BRIDGE/nginx.next" \
-        "$DIR_BRIDGE/panel-ufw.owned" "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/exit-check.log" ||
+        "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/exit-check.log" ||
         error "Failed to remove bridge state"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
     echo

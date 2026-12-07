@@ -181,14 +181,24 @@ configure_node() {
 }
 
 restore_node() {
-    if [ ! -e "$STATE_DIR" ] && grep -Fq 'listen unix:/dev/shm/nginx.sock ssl proxy_protocol;' "$NGINX_CONF"; then
-        echo -e "${GREEN}${CHECK}${NC} Node configuration is already restored"
-        return 0
+    local https_rule="ufw allow 443/tcp comment 'HTTPS'"
+    local confirm bridge_ip bridge_rule rules
+    if [ ! -e "$STATE_DIR" ]; then
+        rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
+        if grep -Fq 'listen unix:/dev/shm/nginx.sock ssl proxy_protocol;' "$NGINX_CONF" &&
+            ! grep -Fq 'location ^~ /xhttp-lab/' "$NGINX_CONF" &&
+            grep -Fxq "$https_rule" <<< "$rules" &&
+            ! grep -Fq "comment 'Bridge XHTTP'" <<< "$rules"; then
+            echo -e "${GREEN}${CHECK}${NC} Node configuration is already restored"
+            return 0
+        fi
+        error "Node backup not found. Cannot verify the previous configuration."
     fi
-    [ -s "$STATE_DIR/nginx.before" ] && [ -s "$STATE_DIR/bridge-ip" ] ||
+    [ -s "$STATE_DIR/nginx.before" ] && [ -s "$STATE_DIR/bridge-ip" ] &&
+        grep -Fxq "$https_rule" "$STATE_DIR/ufw.before" ||
         error "Node backup not found"
-    local confirm bridge_ip rules
     bridge_ip=$(cat "$STATE_DIR/bridge-ip")
+    bridge_rule="ufw allow from $bridge_ip to any port 443 proto tcp comment 'Bridge XHTTP'"
     if ! cmp -s "$NGINX_CONF" "$STATE_DIR/nginx.after" &&
         ! cmp -s "$NGINX_CONF" "$STATE_DIR/nginx.before"; then
         error "Nginx configuration changed since setup. Review the backup in $STATE_DIR."
@@ -200,6 +210,15 @@ restore_node() {
         echo -e "${YELLOW}${WARNING}${NC} Cancelled"
         return 0
     fi
+    rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
+    if grep -Fq "from $bridge_ip to any port 443" <<< "$rules" &&
+        ! grep -Fxq "$bridge_rule" <<< "$rules"; then
+        error "The bridge firewall rule has changed"
+    fi
+    if grep -Eq '^ufw allow 443/tcp([[:space:]]|$)' <<< "$rules" &&
+        ! grep -Fxq "$https_rule" <<< "$rules"; then
+        error "The HTTPS firewall rule has changed"
+    fi
 
     echo
     echo -e "${CYAN}${INFO}${NC} Restoring node configuration..."
@@ -210,13 +229,12 @@ restore_node() {
         error "Failed to restore Nginx. The backup has been kept."
 
     echo -e "${GRAY}  ${ARROW}${NC} Restoring direct HTTPS access"
-    ufw allow 443/tcp comment 'HTTPS' || error "Failed to reopen port 443"
-    rules=$(ufw show added) || error "Failed to read UFW rules"
-    if grep -Fq "from $bridge_ip to any port 443" <<< "$rules"; then
-        grep -F "from $bridge_ip to any port 443" <<< "$rules" |
-            grep -Fq "comment 'Bridge XHTTP'" || error "The bridge firewall rule has changed"
+    if grep -Fxq "$bridge_rule" <<< "$rules"; then
         ufw --force delete allow from "$bridge_ip" to any port 443 proto tcp ||
             error "Failed to remove the bridge rule"
+    fi
+    if ! grep -Fxq "$https_rule" <<< "$rules"; then
+        ufw allow 443/tcp comment 'HTTPS' || error "Failed to reopen port 443"
     fi
     rm -f -- "$STATE_DIR/configured" "$STATE_DIR/domain" "$STATE_DIR/bridge-ip" \
         "$STATE_DIR/nginx.before" "$STATE_DIR/nginx.after" "$STATE_DIR/ufw.before" &&
