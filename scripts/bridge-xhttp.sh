@@ -1076,16 +1076,11 @@ remove_node() {
         return
     fi
 
-    echo -e "${CYAN}${INFO}${NC} Updating bridge..."
-    echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
     profile=$(update_bridge_profile "$routes") && activate_bridge_inbounds "$profile" &&
         write_bridge_nginx "$routes" ||
         error "Failed to update the remaining routes"
-    echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
     reload_bridge_nginx || error "Failed to reload Nginx"
-    echo -e "${GREEN}${CHECK}${NC} Bridge configuration updated"
 
-    echo
     echo -e "${PURPLE}===============${NC}"
     echo -e "${GREEN}${CHECK}${NC} Node removed"
     echo -e "${PURPLE}===============${NC}"
