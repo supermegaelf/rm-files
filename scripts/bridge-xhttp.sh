@@ -850,8 +850,8 @@ check_xhttp_exit() (
         probe_config=$(mktemp) || exit 1
         trap '\''rm -f -- "$probe_config"'\'' EXIT
         cat > "$probe_config" &&
-            xray run -test -c "$probe_config" >/dev/null &&
-            timeout 20 xray run -c "$probe_config"
+            xray run -test -format json -c "$probe_config" >/dev/null &&
+            timeout 20 xray run -format json -c "$probe_config"
     ' <<< "$config" > "$DIR_BRIDGE/exit-check.log" 2>&1 &
     probe_pid=$!
     trap 'wait "$probe_pid" 2>/dev/null || true' EXIT
