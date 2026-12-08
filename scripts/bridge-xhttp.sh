@@ -1356,8 +1356,6 @@ remove_node() {
     if [ "$routes" = '[]' ]; then
         echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
         echo
-        echo -e "${YELLOW}${WARNING}${NC} No nodes remaining, removing bridge"
-        echo
         remove_bridge_services
         return
     fi
