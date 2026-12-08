@@ -1071,8 +1071,15 @@ print_node_command() {
 check_exit_https() {
     local domain="$1"
     local ip="$2"
+    local wait_for_listener="${3:-false}"
     local version
+    local retry_options=()
+
+    if [ "$wait_for_listener" = true ]; then
+        retry_options=(--retry 15 --retry-connrefused --retry-delay 2 --retry-max-time 30)
+    fi
     version=$(curl -4 --noproxy '*' -fsS --http2 --connect-timeout 5 --max-time 12 \
+        "${retry_options[@]}" \
         --resolve "$domain:443:$ip" -o /dev/null -w '%{http_version}' "https://$domain/") || return 1
     if [ "$version" != 2 ]; then
         printf 'Expected HTTP/2 from %s (%s), got HTTP/%s\n' "$domain" "$ip" "$version" >&2
@@ -1296,7 +1303,7 @@ restore_exit() {
         error "Failed to restore the original node profile in the panel"
     wait_for_inbound "$node_uuid" "$(jq -r '.[0]' <<< "$inbounds")" ||
         error "The original node inbound did not become ready"
-    check_exit_https "$domain" "$ip" ||
+    check_exit_https "$domain" "$ip" true ||
         error "The restored node did not respond over direct HTTPS with HTTP/2"
     touch "$dir/direct-restored" || error "Failed to save the verified node restoration"
     echo -e "${CYAN}${INFO}${NC} ${block_title:-Restoring host in panel}..."
