@@ -21,6 +21,7 @@ readonly ARROW="→"
 
 DIR_BRIDGE="/usr/local/remnawave_xhttp_bridge"
 CREDS_FILE="$DIR_BRIDGE/bridge.conf"
+BRIDGE_REMOVAL_FILE="$DIR_BRIDGE/bridge-removing"
 
 #======================
 # VALIDATION FUNCTIONS
@@ -91,8 +92,10 @@ show_main_menu() {
     echo -e "${CYAN}Please select an option:${NC}"
     echo
     if [ "$HAPROXY_INSTALLED" = true ]; then
-        echo -e "${GREEN}1.${NC} Add node"
-        echo -e "${RED}2.${NC} Remove node"
+        if [ ! -f "$BRIDGE_REMOVAL_FILE" ]; then
+            echo -e "${GREEN}1.${NC} Add node"
+            echo -e "${RED}2.${NC} Remove node"
+        fi
         echo -e "${RED}3.${NC} Remove bridge"
         echo -e "${YELLOW}4.${NC} Exit"
     else
@@ -269,6 +272,7 @@ input_bridge_settings() {
 
     BRIDGE_DOMAIN="$NODE_DOMAIN"
     CERT_DOMAIN="$NODE_DOMAIN"
+    rm -f -- "$BRIDGE_REMOVAL_FILE" || error "Failed to clear the previous bridge removal state"
     save_credentials || error "Failed to save bridge credentials"
 }
 
@@ -461,6 +465,15 @@ assign_profile() {
     local node_uuid="$1"
     local profile_uuid="$2"
     local inbounds="$3"
+    local node
+    node=$(api_read "/api/nodes/$node_uuid") || return 1
+    if jq -e --arg uuid "$node_uuid" --arg profile "$profile_uuid" --argjson inbounds "$inbounds" '
+        .uuid == $uuid and .isConnected and
+        .configProfile.activeConfigProfileUuid == $profile and
+        (.configProfile.activeInbounds | map(.uuid) | sort) == ($inbounds | sort)
+    ' <<< "$node" > /dev/null; then
+        return 0
+    fi
     api_write PATCH /api/nodes "$(jq -cn \
         --arg uuid "$node_uuid" --arg profile "$profile_uuid" --argjson inbounds "$inbounds" \
         '{uuid:$uuid, configProfile:{activeConfigProfileUuid:$profile,activeInbounds:$inbounds}}')" > /dev/null
@@ -491,6 +504,10 @@ update_squad() {
             if $action == "add" then if index($id) then . else . + [$id] end
             else map(select(. != $id)) end)}
     ' <<< "$squad") || return 1
+    if jq -e --argjson requested "$body" '[.inbounds[].uuid] == $requested.inbounds' \
+        <<< "$squad" > /dev/null; then
+        return 0
+    fi
     api_write PATCH /api/internal-squads "$body" > /dev/null
 }
 
@@ -498,7 +515,8 @@ generate_xray_config() {
     local role="$1"
     local routes="$2"
     local service_uuid="${3:-}"
-    jq -cn --arg role "$role" --argjson routes "$routes" --arg user "$service_uuid" '
+    local exit_tag="${4:-}"
+    jq -cn --arg role "$role" --argjson routes "$routes" --arg user "$service_uuid" --arg exit_tag "$exit_tag" '
         def private_ips: [
             "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
             "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4", "::/128", "::1/128", "fc00::/7",
@@ -511,12 +529,12 @@ generate_xray_config() {
         {log:{loglevel:"warning"},outbounds:[{tag:"BLOCK",protocol:"blackhole"}],
          routing:{domainStrategy:"IPIfNonMatch",rules:[{type:"field",ip:private_ips,outboundTag:"BLOCK"}]}}
         | if $role == "exit" then
-            .inbounds = [inbound("EXIT_IN";10000;{
+            .inbounds = [inbound($exit_tag;10000;{
                 network:"xhttp",security:"none",xhttpSettings:{path:"/api/v1/stream/",mode:"auto"}
             })] |
             .outbounds += [{tag:"DIRECT",protocol:"freedom",settings:{},
                 streamSettings:{sockopt:{domainStrategy:"UseIPv4"}}}] |
-            .routing.rules += [route("EXIT_IN";"DIRECT")]
+            .routing.rules += [route($exit_tag;"DIRECT")]
           else
             .inbounds = [$routes[] | inbound(.inbound;.port;{
                 network:"ws",security:"none",wsSettings:{path:.path}
@@ -533,9 +551,15 @@ generate_xray_config() {
 
 list_routes() (
     set -o pipefail
-    local file
+    local include="${1:-}"
+    local file dir
     for file in "$DIR_BRIDGE"/nodes/*/route.json; do
-        [ -f "$file" ] && [ ! -f "${file%/*}/removal-pending" ] || continue
+        [ -f "$file" ] || continue
+        dir="${file%/*}"
+        if [ "$include" != all ]; then
+            [ ! -f "$dir/removal-pending" ] || continue
+            [ -f "$dir/active" ] || [ "$include" = configured ] || [ "$dir" = "$include" ] || continue
+        fi
         cat "$file" || return 1
     done | jq -sc '.'
 )
@@ -810,20 +834,36 @@ snapshot_exit() {
 ensure_exit_profile() {
     local dir="$1"
     local domain="${NODE_DOMAIN//./-}"
-    local config body id node_uuid
+    local config body id node_uuid exit_tag request objects
     node_uuid=$(jq -er '.uuid' "$dir/node.json") || return 1
+    exit_tag="EXIT_IN_${node_uuid//-/}"
     local name="ExitConfig-$domain"
     local fallback_name="ExitConfig-${domain:0:10}-${node_uuid:0:8}"
-    if [ -s "$dir/exit-profile.request" ]; then
-        name=$(jq -er '.name' "$dir/exit-profile.request") || return 1
-    elif [ "${#name}" -gt 30 ]; then
+    if [ "${#name}" -gt 30 ]; then
         name="$fallback_name"
     fi
-    config=$(generate_xray_config exit '[]') || return 1
+
+    if [ ! -s "$dir/exit-profile" ] && [ -s "$dir/exit-profile.request" ]; then
+        request=$(cat "$dir/exit-profile.request") || return 1
+        name=$(jq -er '.name' <<< "$request") || return 1
+        if jq -e '.config.inbounds[0].tag == "EXIT_IN"' <<< "$request" > /dev/null; then
+            objects=$(find_panel_objects /api/config-profiles "$request") || return 1
+            if [ "$objects" = '[]' ]; then
+                rm -f -- "$dir/exit-profile.request" || return 1
+            else
+                create_object "$dir/exit-profile" /api/config-profiles "$request" || return 1
+            fi
+        fi
+    fi
+
+    config=$(generate_xray_config exit '[]' '' "$exit_tag") || return 1
     body=$(jq -cn --arg name "$name" --argjson config "$config" '{name:$name,config:$config}') || return 1
     create_object "$dir/exit-profile" /api/config-profiles "$body" "$fallback_name" || return 1
-    id=$(read_state "$dir/exit-profile")
-    api_read "/api/config-profiles/$id" | jq -er '.inbounds[] | select(.tag=="EXIT_IN") | .uuid'
+    id=$(read_state "$dir/exit-profile") || return 1
+    api_read "/api/config-profiles/$id" | jq -er --arg tag "$exit_tag" '
+        [.inbounds[] | select(.tag == $tag or .tag == "EXIT_IN")] |
+        select(length == 1) | .[0].uuid | select(type == "string" and length > 0)
+    '
 }
 
 ensure_backend_user() {
@@ -848,7 +888,7 @@ save_bridge_route() {
     [ ! -s "$dir/route.json" ] || return 0
     local base_port=10000
     local routes index route listeners
-    routes=$(list_routes) || return 1
+    routes=$(list_routes all) || return 1
     listeners=$(ss -H -ltn) || return 1
     index=0
     while jq -e --argjson port "$((base_port + index))" --argjson i "$index" '
@@ -870,6 +910,7 @@ save_bridge_route() {
 
 verify_bridge_profile_hosts() {
     local profile="$1"
+    local routes="$2"
     local hosts uuids uuid file dir
 
     hosts=$(api_read /api/hosts) &&
@@ -886,17 +927,31 @@ verify_bridge_profile_hosts() {
             dir="${file%/*}"
             break
         done
-        [ -n "$dir" ] && verify_saved_host "$dir" || return 1
+        [ -n "$dir" ] && jq -e --arg domain "${dir##*/}" \
+            'any(.[]; .domain == $domain)' <<< "$routes" > /dev/null &&
+            verify_saved_host "$dir" bridge || return 1
     done <<< "$uuids"
+
+    for file in "$DIR_BRIDGE"/nodes/*/route.json; do
+        dir="${file%/*}"
+        [ -f "$file" ] && [ -f "$dir/active" ] && [ ! -f "$dir/removing" ] &&
+            [ ! -f "$dir/direct-restored" ] && [ ! -f "$dir/removal-pending" ] || continue
+        uuid=$(jq -er '.uuid' "$dir/host.json") && grep -Fxq -- "$uuid" <<< "$uuids" || return 1
+    done
 }
 
 update_bridge_profile() {
     local routes="$1"
-    local config body profile
+    local config body profile current
     config=$(generate_xray_config bridge "$routes" "$(read_state "$DIR_BRIDGE/backend-vless")") || return 1
     profile=$(read_state "$DIR_BRIDGE/bridge-profile")
     if [ -n "$profile" ]; then
-        verify_bridge_profile_hosts "$profile" || error "Another host is using the bridge profile"
+        verify_bridge_profile_hosts "$profile" "$routes" || error "The hosts linked to the bridge profile have changed"
+        current=$(api_read "/api/config-profiles/$profile") || return 1
+        if jq -e --argjson config "$config" '.config == $config' <<< "$current" > /dev/null; then
+            printf '%s\n' "$current"
+            return 0
+        fi
         body=$(jq -cn --arg uuid "$profile" --argjson config "$config" '{uuid:$uuid,config:$config}') || return 1
         api_write PATCH /api/config-profiles "$body"
     else
@@ -968,6 +1023,7 @@ verify_original_inbound() {
 
 verify_saved_host() {
     local dir="$1"
+    local expected="${2:-either}"
     local original current bridge='null' uuid inbound_uuid
 
     original=$(jq -ce --slurpfile route "$dir/route.json" --slurpfile node "$dir/node.json" '
@@ -985,7 +1041,7 @@ verify_saved_host() {
         bridge=$(build_bridge_host "$dir" "$inbound_uuid") || return 1
     fi
 
-    jq -e --argjson original "$original" --argjson bridge "$bridge" '
+    jq -e --arg expected "$expected" --argjson original "$original" --argjson bridge "$bridge" '
         def settings:
             {uuid, address, port, inbound: (.inbound | {configProfileUuid, configProfileInboundUuid}),
              sni: (.sni // ""), host: (.host // ""), path: (.path // ""), alpn: (.alpn // ""),
@@ -993,7 +1049,8 @@ verify_saved_host() {
              keepSniBlank: (.keepSniBlank // false)};
         select((.remark // "" | test("cdn"; "i") | not) and (.mapper == null or .mapper == {})) |
         settings as $current |
-        $current == ($original | settings) or ($bridge != null and $current == ($bridge | settings))
+        ($expected != "bridge" and $current == ($original | settings)) or
+        ($expected != "original" and $bridge != null and $current == ($bridge | settings))
     ' <<< "$current" > /dev/null || error "The saved host has changed or belongs to a CDN"
 }
 
@@ -1026,6 +1083,31 @@ verify_exit_profile() {
     ' <<< "$current" > /dev/null
 }
 
+verify_original_access() {
+    local dir="$1"
+    local profile inbounds current squads bridge_inbound=""
+    profile=$(jq -er '.profile' "$dir/node.json") &&
+        inbounds=$(jq -ce '.inbounds | select(type == "array" and length > 0)' "$dir/node.json") &&
+        current=$(api_read "/api/config-profiles/$profile") || return 1
+    jq -e --arg profile "$profile" --argjson inbounds "$inbounds" '
+        .uuid == $profile and
+        ([.inbounds[] | select(.security == "reality" and .port == 443) | .uuid] as $available |
+         all($inbounds[]; . as $id | $available | index($id) != null))
+    ' <<< "$current" > /dev/null || return 1
+
+    if [ -f "$dir/active" ] && [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ]; then
+        bridge_inbound=$(read_state "$dir/bridge-inbound") && [ -n "$bridge_inbound" ] || return 1
+    fi
+    squads=$(api_read /api/internal-squads) || return 1
+    jq -e --argjson inbounds "$inbounds" --arg bridge "$bridge_inbound" --slurpfile saved "$dir/squads.json" '
+        def squad_ids($inbound):
+            [.internalSquads[] | select(any(.inbounds[]; .uuid == $inbound)) | .uuid] | sort;
+        ($saved[0] | sort) as $expected |
+        squad_ids($inbounds[0]) == $expected and
+        ($bridge == "" or squad_ids($bridge) == $expected)
+    ' <<< "$squads" > /dev/null
+}
+
 update_panel_host() {
     local dir="$1"
     local inbound_uuid="$2"
@@ -1034,7 +1116,7 @@ update_panel_host() {
     host=$(build_bridge_host "$dir" "$inbound_uuid") || return 1
     echo -e "${CYAN}${INFO}${NC} Updating host in panel..."
     echo -e "${GRAY}  ${ARROW}${NC} Setting address=${BRIDGE_IP}, sni=${BRIDGE_DOMAIN}"
-    api_write PATCH /api/hosts "$host" > /dev/null || return 1
+    api_write PATCH /api/hosts "$host" > /dev/null && verify_saved_host "$dir" bridge || return 1
     echo -e "${GREEN}${CHECK}${NC} Host updated"
 }
 
@@ -1047,7 +1129,7 @@ restore_panel_host() {
         (.keepSniBlank | select(. == null))
     )' "$dir/host.json") || return 1
     echo -e "${GRAY}  ${ARROW}${NC} Restoring address=$(jq -r '.address' <<< "$host"), sni=$(jq -r '.sni' <<< "$host")"
-    api_write PATCH /api/hosts "$host" > /dev/null
+    api_write PATCH /api/hosts "$host" > /dev/null && verify_saved_host "$dir" original
 }
 
 #======================
@@ -1125,10 +1207,52 @@ check_xhttp_exit() (
     return 1
 )
 
+check_bridge_routes() {
+    local routes="$1"
+    local paths path code attempt max_attempts=5
+    paths=$(jq -er '[.[].path] | join("\n")' <<< "$routes") || return 1
+
+    while IFS= read -r path; do
+        [ -n "$path" ] || continue
+        for ((attempt=1; attempt<=max_attempts; attempt++)); do
+            # The idle connection can close or time out after the HTTP 101 response.
+            code=$(curl -4 --noproxy '*' -sS --http1.1 --connect-timeout 2 --max-time 3 \
+                --resolve "$BRIDGE_DOMAIN:443:127.0.0.1" \
+                -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+                -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+                -o /dev/null -w '%{http_code}' "https://$BRIDGE_DOMAIN$path" || true)
+            [ "$code" = 101 ] && break
+            if [ "$attempt" -lt "$max_attempts" ]; then
+                echo -e "${GRAY}  ${ARROW}${NC} Retrying WebSocket upgrade for $path in 2 seconds"
+                sleep 2
+            fi
+        done
+        if [ "$code" != 101 ]; then
+            printf 'WebSocket upgrade failed for %s (HTTP %s)\n' "$path" "${code:-unknown}" >&2
+            return 1
+        fi
+    done <<< "$paths"
+}
+
+check_pending_node_changes() {
+    local selected="$1"
+    local file dir
+    for file in "$DIR_BRIDGE"/nodes/*/route.json; do
+        [ -f "$file" ] || continue
+        dir="${file%/*}"
+        [ "$dir" != "$selected" ] || continue
+        if [ ! -f "$dir/active" ] || [ -f "$dir/removing" ] ||
+            [ -f "$dir/direct-restored" ] || [ -f "$dir/removal-pending" ]; then
+            error "Finish the pending operation for ${dir##*/} first, or select Remove bridge"
+        fi
+    done
+}
+
 setup_exit() {
     local dir="$DIR_BRIDGE/nodes/$NODE_DOMAIN"
     local operation="${1:-Preparing XHTTP bridge}"
-    [ ! -f "$dir/removal-pending" ] || error "Finish removing this node before adding it again"
+    [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ] && [ ! -f "$dir/removal-pending" ] ||
+        error "Finish removing this node before adding it again"
     if [ -f "$dir/active" ]; then
         error "Node domain $NODE_DOMAIN is already configured"
     fi
@@ -1150,7 +1274,7 @@ setup_exit() {
     state_file "$dir/exit-inbound" "$exit_inbound" || error "Failed to save the exit inbound"
     service_uuid=$(ensure_backend_user "$exit_inbound") || error "Failed to prepare the bridge backend user"
     state_file "$DIR_BRIDGE/backend-vless" "$service_uuid" || error "Failed to save the backend user"
-    routes=$(list_routes) && profile=$(update_bridge_profile "$routes") &&
+    routes=$(list_routes "$dir") && profile=$(update_bridge_profile "$routes") &&
         activate_bridge_inbounds "$profile" || error "Failed to configure the bridge node"
     bridge_inbound=$(jq -er --arg tag "$(jq -r '.inbound' "$dir/route.json")" \
         '.inbounds[] | select(.tag == $tag) | .uuid' <<< "$profile") || error "Bridge inbound not found"
@@ -1177,22 +1301,32 @@ setup_exit() {
     fi
     wait_for_inbound "$(read_state "$DIR_BRIDGE/bridge-node")" "$bridge_inbound" ||
         error "The panel cannot reach the bridge inbound"
+    echo -e "${GRAY}  ${ARROW}${NC} Checking WebSocket routes through HAProxy"
+    check_bridge_routes "$routes" || error "The bridge WebSocket check failed"
 
     node_uuid=$(jq -er '.uuid' "$dir/node.json") || error "Saved node UUID not found"
     verify_original_inbound "$dir" "$NODE_DOMAIN" "$NODE_IP"
     verify_saved_host "$dir" && verify_exit_profile "$dir" ||
         error "The exit node or profile has changed since setup"
-    assign_profile "$node_uuid" "$(read_state "$dir/exit-profile")" "$(jq -cn --arg id "$exit_inbound" '[$id]')" &&
-        wait_for_inbound "$node_uuid" "$exit_inbound" || error "Failed to activate the exit profile"
+    verify_original_access "$dir" || error "The original Reality profile or user squad access has changed for $NODE_DOMAIN"
     echo -e "${GREEN}${CHECK}${NC} XHTTP bridge prepared"
 
+    echo
+    echo -e "${YELLOW}${WARNING}${NC} Direct Reality access for $NODE_DOMAIN will pause until the XHTTP setup is complete."
+    echo
+    echo -e "${CYAN}${INFO}${NC} Switching node to XHTTP..."
+    echo -e "${GRAY}  ${ARROW}${NC} Activating the exit profile"
+    assign_profile "$node_uuid" "$(read_state "$dir/exit-profile")" "$(jq -cn --arg id "$exit_inbound" '[$id]')" &&
+        wait_for_inbound "$node_uuid" "$exit_inbound" || error "Failed to activate the exit profile"
+    echo -e "${GREEN}${CHECK}${NC} Exit profile activated"
     echo
     print_node_command "$NODE_DOMAIN" "$NODE_IP" "$BRIDGE_IP"
     echo
     read_input confirm "Is the node configuration applied? (y/n): " "$YELLOW"
-    [[ "$confirm" = y || "$confirm" = Y ]] || error "Node setup is pending. Run this menu option again to continue."
-
     echo
+    [[ "$confirm" = y || "$confirm" = Y ]] ||
+        error "Node setup is pending. Run Add node to continue or Remove node to restore direct access"
+
     echo -e "${CYAN}${INFO}${NC} Checking XHTTP connection..."
     echo -e "${GRAY}  ${ARROW}${NC} Checking HTTPS on the node"
     check_exit_https "$NODE_DOMAIN" "$NODE_IP" ||
@@ -1249,6 +1383,7 @@ add_node() {
     input_node_domain
     input_node_ip
     echo -e "${CYAN}Bridge IP: ${WHITE}${BRIDGE_IP}${NC}"
+    check_pending_node_changes "$DIR_BRIDGE/nodes/$NODE_DOMAIN"
     if [ ! -f "$DIR_BRIDGE/haproxy.ready" ]; then
         install_bridge
         return
@@ -1260,6 +1395,20 @@ add_node() {
     echo -e "${GREEN}${CHECK}${NC} Node added"
     echo -e "${PURPLE}=============${NC}"
     echo
+}
+
+verify_exit_restoration() {
+    local dir="$1"
+    local exit_inbound bridge_inbound host_uuid
+    [ ! -f "$dir/removal-pending" ] || return 0
+    exit_inbound=$(read_state "$dir/exit-inbound") && bridge_inbound=$(read_state "$dir/bridge-inbound") &&
+        host_uuid=$(jq -er '.uuid' "$dir/host.json") || return 1
+    verify_saved_host "$dir" && verify_exit_profile "$dir" ||
+        error "The exit node or profile has changed since setup"
+    verify_original_access "$dir" ||
+        error "The original Reality profile or user squad access has changed for ${dir##*/}"
+    check_inbound_hosts "$exit_inbound" && check_inbound_hosts "$bridge_inbound" "$host_uuid" ||
+        error "Another host is using one of this node's XHTTP inbounds"
 }
 
 restore_exit() {
@@ -1276,25 +1425,20 @@ restore_exit() {
     route=$(cat "$dir/route.json") || return 1
     domain=$(jq -er '.domain' <<< "$route") && ip=$(jq -er '.ip' <<< "$route") || return 1
     exit_inbound=$(read_state "$dir/exit-inbound") && bridge_inbound=$(read_state "$dir/bridge-inbound") || return 1
-    local host_uuid
-    host_uuid=$(jq -er '.uuid' "$dir/host.json") || return 1
-    verify_saved_host "$dir" && verify_exit_profile "$dir" ||
-        error "The exit node or profile has changed since setup"
-    check_inbound_hosts "$exit_inbound" && check_inbound_hosts "$bridge_inbound" "$host_uuid" ||
-        error "Another host is using one of this node's XHTTP inbounds"
-    if [ -f "$dir/direct-restored" ]; then
-        rm -f -- "$dir/direct-restored" || error "Failed to reset the node restoration checkpoint"
-    else
+    verify_exit_restoration "$dir" || return 1
+    touch "$dir/removing" || error "Failed to save the node removal state"
+    if [ ! -f "$dir/direct-restored" ]; then
+        if [ -f "$dir/active" ]; then
+            echo -e "${YELLOW}${WARNING}${NC} Access through the bridge for $domain will pause until direct access is restored."
+            echo
+        fi
         print_node_command "$domain" "$ip"
         echo
         read_input confirm "Is the previous node configuration restored? (y/n): " "$YELLOW"
         echo
         [[ "$confirm" = y || "$confirm" = Y ]] || return 1
     fi
-    verify_saved_host "$dir" && verify_exit_profile "$dir" ||
-        error "The exit node or profile has changed since setup"
-    check_inbound_hosts "$exit_inbound" && check_inbound_hosts "$bridge_inbound" "$host_uuid" ||
-        error "Another host is using one of this node's XHTTP inbounds"
+    verify_exit_restoration "$dir" || return 1
     node_uuid=$(jq -er '.uuid' "$dir/node.json") &&
         profile_uuid=$(jq -er '.profile' "$dir/node.json") &&
         inbounds=$(jq -ce '.inbounds | select(type == "array" and length > 0)' "$dir/node.json") ||
@@ -1330,10 +1474,18 @@ restore_exit() {
 
 clear_exit_state() {
     local dir="$1"
-    rm -f -- "$dir"/{active,node.json,host.json,squads.json,bridge-inbound,exit-inbound,local-restored,direct-restored,exit-profile,exit-profile.request} &&
+    rm -f -- "$dir"/{active,node.json,host.json,squads.json,bridge-inbound,exit-inbound,local-restored,direct-restored,removing,exit-profile,exit-profile.request} &&
         rm -f -- "$dir"/{node.json,host.json,squads.json,bridge-inbound,exit-inbound,exit-profile,exit-profile.request,route.json}.tmp &&
         rm -f -- "$dir/route.json" "$dir/removal-pending" &&
         rmdir -- "$dir"
+}
+
+show_node_removed() {
+    echo
+    echo -e "${PURPLE}===============${NC}"
+    echo -e "${GREEN}${CHECK}${NC} Node removed"
+    echo -e "${PURPLE}===============${NC}"
+    echo
 }
 
 remove_node() {
@@ -1359,8 +1511,30 @@ remove_node() {
     echo
     [[ "$selection" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$selection" -lt "$i" ] || error "Invalid selection"
     dir="${directories[$((selection - 1))]}"
+    if [ "${#directories[@]}" -gt 1 ] && [ ! -f "$dir/active" ] &&
+        [ ! -f "$dir/removing" ] && [ ! -f "$dir/removal-pending" ] &&
+        [ ! -s "$dir/exit-inbound" ] && [ ! -s "$dir/bridge-inbound" ]; then
+        local exit_profile
+        exit_profile=$(read_panel_object_id /api/config-profiles "$dir/exit-profile") ||
+            error "Failed to verify the pending exit profile"
+        if [ -z "$exit_profile" ]; then
+            verify_saved_host "$dir" && verify_exit_profile "$dir" ||
+                error "The pending node or host has changed since setup"
+            echo -e "${CYAN}${INFO}${NC} Removing pending node..."
+            echo -e "${GRAY}  ${ARROW}${NC} Removing saved state for ${dir##*/}"
+            rm -f -- "$DIR_BRIDGE/errors.log" "$DIR_BRIDGE/exit-check.log" ||
+                error "Failed to remove the bridge error log"
+            clear_exit_state "$dir" || error "Failed to remove pending node state"
+            echo -e "${GREEN}${CHECK}${NC} Saved state removed"
+            show_node_removed
+            return
+        fi
+    fi
+    check_pending_node_changes "$dir"
+    verify_configured_bridge_hosts
     local routes profile block_title="Updating bridge"
     if [ "${#directories[@]}" -eq 1 ]; then
+        verify_haproxy_removal
         block_title="Restoring node in panel"
     fi
     restore_exit "$dir" "$block_title" || error "Node restoration did not complete"
@@ -1381,16 +1555,14 @@ remove_node() {
         error "Failed to update the remaining routes"
     echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
     reload_bridge_nginx || error "Failed to reload Nginx"
+    echo -e "${GRAY}  ${ARROW}${NC} Checking remaining WebSocket routes through HAProxy"
+    check_bridge_routes "$routes" || error "A remaining bridge WebSocket route did not respond"
     rm -f -- "$DIR_BRIDGE/errors.log" "$DIR_BRIDGE/exit-check.log" ||
         error "Failed to remove the bridge error log"
     clear_exit_state "$dir" || error "Failed to remove the restored node state"
     echo -e "${GREEN}${CHECK}${NC} Bridge configuration updated"
 
-    echo
-    echo -e "${PURPLE}===============${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Node removed"
-    echo -e "${PURPLE}===============${NC}"
-    echo
+    show_node_removed
 }
 
 remove_owned_ufw_rule() {
@@ -1428,8 +1600,32 @@ restore_bridge_firewall() {
         error "Failed to remove the HTTPS firewall rule"
 }
 
+verify_haproxy_removal() {
+    if [ ! -f "$DIR_BRIDGE/haproxy.before" ] || [ -f "$DIR_BRIDGE/haproxy.restored" ]; then
+        return 0
+    fi
+    if [ -f "$DIR_BRIDGE/haproxy.owned" ] && ! command -v haproxy >/dev/null 2>&1; then
+        return 0
+    fi
+    cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.next" ||
+        cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.before" ||
+        error "HAProxy configuration changed since setup"
+}
+
+verify_configured_bridge_hosts() {
+    local profile routes
+    profile=$(read_panel_object_id /api/config-profiles "$DIR_BRIDGE/bridge-profile") ||
+        error "Failed to read the bridge profile"
+    if [ -n "$profile" ]; then
+        routes=$(list_routes configured) || error "Failed to read the bridge routes"
+        verify_bridge_profile_hosts "$profile" "$routes" ||
+            error "The hosts linked to the bridge profile have changed"
+    fi
+}
+
 remove_bridge_services() {
     local profile hosts file
+    verify_haproxy_removal
     profile=$(read_panel_object_id /api/config-profiles "$DIR_BRIDGE/bridge-profile") ||
         error "Failed to read the bridge profile"
     if [ -n "$profile" ]; then
@@ -1438,6 +1634,7 @@ remove_bridge_services() {
                 type == "array" and all(.[]; .inbound.configProfileUuid != $profile)
             ' <<< "$hosts" > /dev/null || error "Another host is using the bridge profile"
     fi
+    touch "$BRIDGE_REMOVAL_FILE" || error "Failed to save the bridge removal state"
     delete_object /api/nodes "$DIR_BRIDGE/bridge-node" &&
         delete_object /api/config-profiles "$DIR_BRIDGE/bridge-profile" &&
         delete_object /api/users "$DIR_BRIDGE/backend-user" &&
@@ -1449,9 +1646,6 @@ remove_bridge_services() {
     if [ -f "$DIR_BRIDGE/haproxy.before" ] && [ ! -f "$DIR_BRIDGE/haproxy.restored" ]; then
         if [ -f "$DIR_BRIDGE/haproxy.owned" ] && ! command -v haproxy >/dev/null 2>&1; then
             echo -e "${GRAY}  ${ARROW}${NC} HAProxy package already removed"
-        elif ! cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.next" &&
-            ! cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.before"; then
-            error "HAProxy configuration changed since setup"
         elif [ -f "$DIR_BRIDGE/haproxy.owned" ]; then
             systemctl disable --now haproxy >&2 || error "Failed to stop and disable HAProxy"
             apt-get -o DPkg::Lock::Timeout=120 purge -y haproxy >&2 || error "Failed to purge HAProxy"
@@ -1488,10 +1682,11 @@ remove_bridge_services() {
         [ -f "$file" ] || continue
         clear_exit_state "${file%/*}" || error "Failed to remove the restored node state"
     done
-    rm -f -- "$CREDS_FILE" "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
+    rm -f -- "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
         "$DIR_BRIDGE"/haproxy.{before,base,next,owned,active,enabled,ready,restored} "$DIR_BRIDGE/nginx.next" \
         "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/exit-check.log" "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove bridge state"
+    rm -f -- "$CREDS_FILE" "$BRIDGE_REMOVAL_FILE" || error "Failed to clear the bridge removal state"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
     echo
     echo -e "${PURPLE}=================${NC}"
@@ -1501,14 +1696,32 @@ remove_bridge_services() {
 }
 
 remove_bridge() {
-    echo
-    echo -e "${GREEN}Restoring hosts${NC}"
-    echo -e "${GREEN}===============${NC}"
-    echo
-    local file
+    local file dir
+    local directories=()
+    verify_haproxy_removal
+    verify_configured_bridge_hosts
     for file in "$DIR_BRIDGE"/nodes/*/route.json; do
         [ -f "$file" ] || continue
-        restore_exit "$(dirname "$file")" || error "Node restoration did not complete"
+        dir="${file%/*}"
+        verify_exit_restoration "$dir" || error "Failed to verify a node before bridge removal"
+        directories+=("$dir")
+    done
+    touch "$BRIDGE_REMOVAL_FILE" || error "Failed to save the bridge removal state"
+
+    echo
+    if [ "${#directories[@]}" -gt 0 ]; then
+        echo -e "${GREEN}Restoring hosts${NC}"
+        echo -e "${GREEN}===============${NC}"
+        echo
+    fi
+    for dir in "${directories[@]}"; do
+        if [ -f "$dir/removal-pending" ]; then
+            echo -e "${CYAN}${INFO}${NC} Checking node restoration..."
+            echo -e "${GRAY}  ${ARROW}${NC} Reading saved state for ${dir##*/}"
+            echo -e "${GREEN}${CHECK}${NC} Node already restored"
+        else
+            restore_exit "$dir" || error "Node restoration did not complete. Run Remove bridge to continue"
+        fi
         echo
     done
     remove_bridge_services
@@ -1533,6 +1746,10 @@ main() {
     read_input SETUP_TYPE "Enter your choice: "
 
     if [ "$HAPROXY_INSTALLED" = true ]; then
+        if [ -f "$BRIDGE_REMOVAL_FILE" ] && [[ "$SETUP_TYPE" != 3 && "$SETUP_TYPE" != 4 ]]; then
+            echo
+            error "Bridge removal is pending. Please enter 3 or 4"
+        fi
         case $SETUP_TYPE in
             1) add_node ;;
             2) remove_node ;;
