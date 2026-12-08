@@ -273,9 +273,9 @@ input_bridge_settings() {
 }
 
 
-#=====================
+#======================
 # BRIDGE CONFIGURATION
-#=====================
+#======================
 
 NODE_VERSION="3.2.2"
 
@@ -583,7 +583,6 @@ EOF
 }
 EOF
     } > "$DIR_BRIDGE/nginx.next" || return 1
-    # Preserve the inode mounted in the container.
     cat "$DIR_BRIDGE/nginx.next" > /opt/remnanode/nginx.conf
 }
 
@@ -705,9 +704,9 @@ EOF
     chmod 750 /etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge && touch "$DIR_BRIDGE/renewal.owned"
 }
 
-#==================
+#===================
 # HAPROXY FUNCTIONS
-#==================
+#===================
 
 generate_haproxy_config() {
     local source="$DIR_BRIDGE/haproxy.before"
@@ -768,9 +767,9 @@ reload_haproxy() {
     fi
 } >&2
 
-#=================
+#==================
 # PANEL OPERATIONS
-#=================
+#==================
 
 snapshot_exit() {
     local dir="$1"
@@ -1066,7 +1065,7 @@ print_node_command() {
     fi
     echo -e "${YELLOW}${WARNING} Action required${NC}"
     echo -e "${CYAN}On \"$ip\" node ($domain), run:${NC}"
-    echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/${BRIDGE_XHTTP_REF:-main}/scripts/bridge-xhttp-edit.sh)${arguments}${NC}"
+    echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/${BRIDGE_XHTTP_REF:-main}/scripts/bridge-xhttp-node.sh)${arguments}${NC}"
 }
 
 check_exit_https() {
@@ -1093,7 +1092,6 @@ check_xhttp_exit() (
             .outbounds = [.outbounds[1]] | del(.routing)
         ') || return 1
     cd /opt/remnanode || return 1
-    # Run a bounded client in the existing container and keep its SOCKS port local.
     docker compose exec -T remnanode sh -c '
         umask 077
         probe_config=$(mktemp) || exit 1

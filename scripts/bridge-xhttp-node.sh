@@ -1,7 +1,7 @@
 #!/bin/bash
 
 #============================
-# REMNAWAVE XHTTP EXIT SETUP
+# REMNAWAVE XHTTP NODE SETUP
 #============================
 
 readonly RED='\033[0;31m'
@@ -85,9 +85,9 @@ nginx_is_running() {
 
 show_main_menu() {
     echo
-    echo -e "${PURPLE}====================${NC}"
-    echo -e "${WHITE}REMNAWAVE XHTTP EXIT${NC}"
-    echo -e "${PURPLE}====================${NC}"
+    echo -e "${PURPLE}=====================${NC}"
+    echo -e "${WHITE}REMNAWAVE XHTTP NODE${NC}"
+    echo -e "${PURPLE}=====================${NC}"
     echo
     echo -e "${CYAN}Please select an option:${NC}"
     echo
@@ -243,9 +243,9 @@ configure_node() {
     nginx_is_running || error "The remnawave-nginx service must be running"
 
     echo
-    echo -e "${PURPLE}===============${NC}"
+    echo -e "${PURPLE}================${NC}"
     echo -e "${WHITE}Configure XHTTP${NC}"
-    echo -e "${PURPLE}===============${NC}"
+    echo -e "${PURPLE}================${NC}"
     echo
 
     if [ "$#" -eq 0 ]; then
@@ -325,9 +325,9 @@ configure_node() {
     echo -e "${GREEN}${CHECK}${NC} XHTTP configured"
 
     echo
-    echo -e "${PURPLE}========================${NC}"
+    echo -e "${PURPLE}=========================${NC}"
     echo -e "${GREEN}${CHECK}${NC} Configuration complete"
-    echo -e "${PURPLE}========================${NC}"
+    echo -e "${PURPLE}=========================${NC}"
     echo
 }
 
@@ -338,9 +338,9 @@ restore_node() {
     local recovery_file
 
     echo
-    echo -e "${PURPLE}==========================${NC}"
+    echo -e "${PURPLE}===========================${NC}"
     echo -e "${WHITE}Restore Node Configuration${NC}"
-    echo -e "${PURPLE}==========================${NC}"
+    echo -e "${PURPLE}===========================${NC}"
     echo
 
     # Older versions could leave an incomplete backup before changing the node.
@@ -437,9 +437,9 @@ restore_node() {
     echo -e "${GREEN}${CHECK}${NC} Node configuration restored"
 
     echo
-    echo -e "${PURPLE}======================${NC}"
+    echo -e "${PURPLE}=======================${NC}"
     echo -e "${GREEN}${CHECK}${NC} Restoration complete"
-    echo -e "${PURPLE}======================${NC}"
+    echo -e "${PURPLE}=======================${NC}"
     echo
 }
 
