@@ -535,10 +535,13 @@ generate_xray_config() {
             } |
             .inbounds = [inbound($exit_tag;10000;{
                 network:"xhttp",security:"none",xhttpSettings:{path:"/api/v1/stream/",mode:"auto"}
-            })] |
+            }) + {sniffing:{enabled:true,routeOnly:true,destOverride:["http","tls","quic"]}}] |
             .outbounds += [{tag:"DIRECT",protocol:"freedom",settings:{},
                 streamSettings:{sockopt:{domainStrategy:"UseIPv4"}}}] |
-            .routing.rules += [route($exit_tag;"DIRECT")]
+            .routing.rules += [
+                {type:"field",protocol:["bittorrent"],outboundTag:"BLOCK"},
+                route($exit_tag;"DIRECT")
+            ]
           else
             .inbounds = [$routes[] | inbound(.inbound;.port;{
                 network:"ws",security:"none",wsSettings:{path:.path}
@@ -850,7 +853,9 @@ ensure_exit_profile() {
     if [ ! -s "$dir/exit-profile" ] && [ -s "$dir/exit-profile.request" ]; then
         request=$(cat "$dir/exit-profile.request") || return 1
         name=$(jq -er '.name' <<< "$request") || return 1
-        if jq -e '.config.inbounds[0].tag == "EXIT_IN" or .config.dns == null' <<< "$request" > /dev/null; then
+        if jq -e '
+            .config.inbounds[0].tag == "EXIT_IN" or .config.dns == null or .config.inbounds[0].sniffing == null
+        ' <<< "$request" > /dev/null; then
             objects=$(find_panel_objects /api/config-profiles "$request") || return 1
             if [ "$objects" = '[]' ]; then
                 rm -f -- "$dir/exit-profile.request" || return 1
