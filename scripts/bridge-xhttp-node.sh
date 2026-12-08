@@ -362,6 +362,7 @@ restore_node() {
             fi
             rm -f -- "$APP_DIR/bridge-xhttp-errors.log" || error "Failed to remove the node error log"
             echo -e "${GREEN}${CHECK}${NC} Node configuration is already restored"
+            echo
             return 0
         fi
         error "Node backup not found. Cannot verify the previous configuration."
