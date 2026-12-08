@@ -213,16 +213,16 @@ reload_nginx() {
         docker compose exec -T remnawave-nginx nginx -s reload
 } >&2
 
-wait_for_port() {
+wait_for_nginx_port() {
     local expected="$1"
     local attempt listening
 
     for ((attempt=1; attempt<=10; attempt++)); do
-        listening=$(ss -H -ltn 'sport = :443') || return 1
-        if [ "$expected" = open ] && [ -n "$listening" ]; then
+        listening=$(ss -H -ltnp 'sport = :443') || return 1
+        if [ "$expected" = open ] && [[ "$listening" == *'"nginx"'* ]]; then
             return 0
         fi
-        if [ "$expected" = closed ] && [ -z "$listening" ]; then
+        if [ "$expected" = closed ] && [[ "$listening" != *'"nginx"'* ]]; then
             return 0
         fi
         sleep 1
@@ -318,7 +318,7 @@ configure_node() {
     echo -e "${GRAY}  ${ARROW}${NC} Applying Nginx configuration"
     write_nginx_config "$STATE_DIR/nginx.after" &&
         reload_nginx &&
-        wait_for_port open ||
+        wait_for_nginx_port open ||
         error "Failed to activate XHTTP"
     rm -f -- "$STATE_DIR/nginx-write-pending" && touch "$STATE_DIR/configured" ||
         error "Failed to record node configuration"
@@ -421,7 +421,7 @@ restore_node() {
             docker compose exec -T remnawave-nginx nginx -t >&2 ||
             error "Failed to start Nginx"
     fi
-    wait_for_port closed || error "Failed to verify port 443 after restoring Nginx"
+    wait_for_nginx_port closed || error "Failed to verify that Nginx stopped listening on port 443"
 
     echo -e "${GRAY}  ${ARROW}${NC} Restoring direct HTTPS access"
     if grep -Fxq "$bridge_rule" <<< "$rules"; then

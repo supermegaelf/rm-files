@@ -1058,7 +1058,7 @@ print_node_command() {
     local domain="$1"
     local ip="$2"
     local bridge_ip="${3:-}"
-    local arguments=""
+    local arguments=" restore"
 
     if [ -n "$bridge_ip" ]; then
         arguments=" configure $domain $bridge_ip"
@@ -1074,7 +1074,10 @@ check_exit_https() {
     local version
     version=$(curl -4 --noproxy '*' -fsS --http2 --connect-timeout 5 --max-time 12 \
         --resolve "$domain:443:$ip" -o /dev/null -w '%{http_version}' "https://$domain/") || return 1
-    [ "$version" = 2 ]
+    if [ "$version" != 2 ]; then
+        printf 'Expected HTTP/2 from %s (%s), got HTTP/%s\n' "$domain" "$ip" "$version" >&2
+        return 1
+    fi
 }
 
 check_xhttp_exit() (
@@ -1272,12 +1275,14 @@ restore_exit() {
         error "The exit node or profile has changed since setup"
     check_inbound_hosts "$exit_inbound" && check_inbound_hosts "$bridge_inbound" "$host_uuid" ||
         error "Another host is using one of this node's XHTTP inbounds"
-    if [ ! -f "$dir/local-restored" ]; then
+    if [ -f "$dir/direct-restored" ]; then
+        rm -f -- "$dir/direct-restored" || error "Failed to reset the node restoration checkpoint"
+    else
         print_node_command "$domain" "$ip"
         echo
         read_input confirm "Is the previous node configuration restored? (y/n): " "$YELLOW"
         echo
-        [[ "$confirm" = y || "$confirm" = Y ]] && touch "$dir/local-restored" || return 1
+        [[ "$confirm" = y || "$confirm" = Y ]] || return 1
     fi
     verify_saved_host "$dir" && verify_exit_profile "$dir" ||
         error "The exit node or profile has changed since setup"
@@ -1285,10 +1290,15 @@ restore_exit() {
         error "Another host is using one of this node's XHTTP inbounds"
     node_uuid=$(jq -er '.uuid' "$dir/node.json") &&
         profile_uuid=$(jq -er '.profile' "$dir/node.json") &&
-        inbounds=$(jq -ce '.inbounds' "$dir/node.json") &&
-        assign_profile "$node_uuid" "$profile_uuid" "$inbounds" &&
-        wait_for_inbound "$node_uuid" "$(jq -r '.[0]' <<< "$inbounds")" &&
-        check_exit_https "$domain" "$ip" || return 1
+        inbounds=$(jq -ce '.inbounds | select(type == "array" and length > 0)' "$dir/node.json") ||
+        error "Failed to read the original node profile"
+    assign_profile "$node_uuid" "$profile_uuid" "$inbounds" ||
+        error "Failed to restore the original node profile in the panel"
+    wait_for_inbound "$node_uuid" "$(jq -r '.[0]' <<< "$inbounds")" ||
+        error "The original node inbound did not become ready"
+    check_exit_https "$domain" "$ip" ||
+        error "The restored node did not respond over direct HTTPS with HTTP/2"
+    touch "$dir/direct-restored" || error "Failed to save the verified node restoration"
     echo -e "${CYAN}${INFO}${NC} ${block_title:-Restoring host in panel}..."
     restore_panel_host "$dir" || return 1
     if [ -z "$block_title" ]; then
@@ -1313,7 +1323,7 @@ restore_exit() {
 
 clear_exit_state() {
     local dir="$1"
-    rm -f -- "$dir"/{active,node.json,host.json,squads.json,bridge-inbound,exit-inbound,local-restored,exit-profile,exit-profile.request} &&
+    rm -f -- "$dir"/{active,node.json,host.json,squads.json,bridge-inbound,exit-inbound,local-restored,direct-restored,exit-profile,exit-profile.request} &&
         rm -f -- "$dir"/{node.json,host.json,squads.json,bridge-inbound,exit-inbound,exit-profile,exit-profile.request,route.json}.tmp &&
         rm -f -- "$dir/route.json" "$dir/removal-pending" &&
         rmdir -- "$dir"
