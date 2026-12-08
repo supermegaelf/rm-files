@@ -1064,7 +1064,7 @@ print_node_command() {
         arguments=" configure $domain $bridge_ip"
     fi
     echo -e "${YELLOW}${WARNING} Action required${NC}"
-    echo -e "${CYAN}On \"$ip\" node ($domain), run:${NC}"
+    echo -e "${CYAN}On $ip node ($domain), run:${NC}"
     echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/${BRIDGE_XHTTP_REF:-main}/scripts/bridge-xhttp-node.sh)${arguments}${NC}"
 }
 
