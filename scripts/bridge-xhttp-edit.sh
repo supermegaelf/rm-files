@@ -1,8 +1,8 @@
 #!/bin/bash
 
-#==========================
+#============================
 # REMNAWAVE XHTTP EXIT SETUP
-#==========================
+#============================
 
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
@@ -22,6 +22,27 @@ readonly ARROW="→"
 APP_DIR="/opt/remnanode"
 STATE_DIR="$APP_DIR/.bridge-xhttp-edit"
 NGINX_CONF="$APP_DIR/nginx.conf"
+
+#======================
+# VALIDATION FUNCTIONS
+#======================
+
+validate_domain() {
+    [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$ ]]
+}
+
+validate_ip() {
+    local ip="$1"
+    local octet
+    local -a octets
+
+    [[ "$ip" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+    IFS=. read -r -a octets <<< "$ip"
+    for octet in "${octets[@]}"; do
+        ((octet <= 255)) || return 1
+    done
+    return 0
+}
 
 #========================
 # SYSTEM CHECK FUNCTIONS
@@ -45,14 +66,67 @@ check_node() {
         error "Failed to create the command log"
     trap 'rm -f -- "$COMMAND_LOG"' EXIT
     exec 2>"$COMMAND_LOG"
-    [ -s "$NGINX_CONF" ] || error "Nginx configuration not found"
-    docker compose ps --status running --services |
-        grep -Fxq remnawave-nginx || error "The remnawave-nginx service must be running"
     local ufw_status
     ufw_status=$(LC_ALL=C ufw status) || error "Failed to check UFW"
     [[ "$ufw_status" == 'Status: active'* ]] || error "UFW must be active"
     exec 9>"$APP_DIR/.bridge-xhttp-edit.lock" || error "Failed to open the node lock file"
     flock -n 9 || error "Another node operation is running"
+}
+
+nginx_is_running() {
+    local running_services
+    running_services=$(docker compose ps --status running --services) || error "Failed to check the Nginx service"
+    grep -Fxq remnawave-nginx <<< "$running_services"
+}
+
+#=====================
+# MAIN MENU FUNCTIONS
+#=====================
+
+show_main_menu() {
+    echo
+    echo -e "${PURPLE}====================${NC}"
+    echo -e "${WHITE}REMNAWAVE XHTTP EXIT${NC}"
+    echo -e "${PURPLE}====================${NC}"
+    echo
+    echo -e "${CYAN}Please select an option:${NC}"
+    echo
+    echo -e "${GREEN}1.${NC} Configure XHTTP"
+    echo -e "${RED}2.${NC} Restore previous configuration"
+    echo
+    echo -ne "${CYAN}Enter your choice: ${NC}"
+}
+
+#=================
+# INPUT FUNCTIONS
+#=================
+
+read_node_domain() {
+    local file domain
+
+    for file in "$APP_DIR/.env-node" "$APP_DIR/remnawave-node-vars.sh"; do
+        [ -r "$file" ] || continue
+        domain=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?SELFSTEAL_DOMAIN=[[:blank:]]*([^[:space:]]+)[[:space:]]*$/\2/p' "$file" | tail -n 1)
+        case "$domain" in
+            \"*\"|\'*\') domain="${domain:1:-1}" ;;
+        esac
+        if validate_domain "$domain"; then
+            printf '%s\n' "$domain"
+            return 0
+        fi
+    done
+    return 1
+}
+
+input_bridge_ip() {
+    echo -ne "${CYAN}Bridge IP: ${NC}"
+    read -r BRIDGE_IP || error "Failed to read bridge IP"
+    while ! validate_ip "$BRIDGE_IP"; do
+        echo -e "${RED}${CROSS}${NC} Invalid IP address! Please enter a valid IP address."
+        echo
+        echo -ne "${CYAN}Bridge IP: ${NC}"
+        read -r BRIDGE_IP || error "Failed to read bridge IP"
+    done
 }
 
 #=========================
@@ -78,7 +152,7 @@ server {
     root /var/www/html;
     index index.html;
 
-    location ^~ /xhttp-lab/ {
+    location ^~ /api/v1/stream/ {
         allow $bridge_ip;
         deny all;
 
@@ -100,6 +174,40 @@ server {
 EOF
 }
 
+remove_saved_state() {
+    local dir="$1"
+    rm -f -- "$dir/configured" "$dir/domain" "$dir/bridge-ip" "$dir/nginx-write-pending" \
+        "$dir/nginx.before" "$dir/nginx.after" "$dir/ufw.before" "$dir/errors.log" &&
+        rmdir -- "$dir"
+}
+
+save_node_backup() {
+    local domain="$1"
+    local bridge_ip="$2"
+    local cert_path="$3"
+    local rules="$4"
+    local staging_dir
+
+    staging_dir=$(mktemp -d "$STATE_DIR.tmp.XXXXXX") || error "Failed to create a temporary backup directory"
+    if cp -p "$NGINX_CONF" "$staging_dir/nginx.before" &&
+        printf '%s\n' "$rules" > "$staging_dir/ufw.before" &&
+        printf '%s\n' "$domain" > "$staging_dir/domain" &&
+        printf '%s\n' "$bridge_ip" > "$staging_dir/bridge-ip" &&
+        cp "$staging_dir/nginx.before" "$staging_dir/nginx.after" &&
+        generate_nginx_config "$domain" "$bridge_ip" "$cert_path" >> "$staging_dir/nginx.after" &&
+        mv -T -- "$staging_dir" "$STATE_DIR"; then
+        return 0
+    fi
+    remove_saved_state "$staging_dir" || error "Failed to clean up the temporary backup directory"
+    error "Failed to save node configuration"
+}
+
+write_nginx_config() {
+    local config="$1"
+    # Keep the inode used by the existing Docker bind mount.
+    touch "$STATE_DIR/nginx-write-pending" && cat "$config" > "$NGINX_CONF"
+}
+
 reload_nginx() {
     docker compose exec -T remnawave-nginx nginx -t &&
         docker compose exec -T remnawave-nginx nginx -s reload
@@ -107,9 +215,9 @@ reload_nginx() {
 
 wait_for_port() {
     local expected="$1"
-    local attempt
+    local attempt listening
+
     for ((attempt=1; attempt<=10; attempt++)); do
-        local listening
         listening=$(ss -H -ltn 'sport = :443') || return 1
         if [ "$expected" = open ] && [ -n "$listening" ]; then
             return 0
@@ -122,24 +230,60 @@ wait_for_port() {
     return 1
 }
 
-configure_node() {
-    local domain="$1"
-    local bridge_ip="$2"
-    local cert_path rules
+#=================
+# NODE OPERATIONS
+#=================
 
-    [[ "$domain" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$ ]] || error "Invalid node domain"
-    [[ "$bridge_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || error "Invalid bridge IP"
+configure_node() {
+    local domain="${1:-}"
+    local bridge_ip="${2:-}"
+    local cert_path rules listeners
+
+    [ -s "$NGINX_CONF" ] || error "Nginx configuration not found"
+    nginx_is_running || error "The remnawave-nginx service must be running"
+
+    echo
+    echo -e "${PURPLE}===============${NC}"
+    echo -e "${WHITE}Configure XHTTP${NC}"
+    echo -e "${PURPLE}===============${NC}"
+    echo
+
+    if [ "$#" -eq 0 ]; then
+        domain=$(read_node_domain) || error "Valid SELFSTEAL_DOMAIN not found in .env-node or remnawave-node-vars.sh"
+        echo -e "${CYAN}Node self-steal domain: ${WHITE}$domain${NC}"
+        input_bridge_ip
+        bridge_ip="$BRIDGE_IP"
+        echo
+    else
+        validate_domain "$domain" || error "Invalid node domain"
+        validate_ip "$bridge_ip" || error "Invalid bridge IP"
+    fi
+
     if [ -f "$STATE_DIR/configured" ]; then
-        if [ "$(cat "$STATE_DIR/domain")" = "$domain" ] &&
+        echo -e "${CYAN}${INFO}${NC} Checking XHTTP configuration..."
+        echo -e "${GRAY}  ${ARROW}${NC} Comparing the saved node configuration"
+        [ "$(cat "$STATE_DIR/domain")" = "$domain" ] &&
             [ "$(cat "$STATE_DIR/bridge-ip")" = "$bridge_ip" ] &&
-            cmp -s "$NGINX_CONF" "$STATE_DIR/nginx.after"; then
-            echo -e "${GREEN}${CHECK}${NC} XHTTP configuration already applied"
-            return 0
+            cmp -s "$NGINX_CONF" "$STATE_DIR/nginx.after" ||
+            error "Existing XHTTP configuration differs. Restore it first."
+        if ! grep -Fxq '    location ^~ /api/v1/stream/ {' "$NGINX_CONF"; then
+            error "The configured XHTTP path differs. Restore the node first."
         fi
-        error "Existing XHTTP configuration differs. Restore it first."
+
+        echo -e "${GRAY}  ${ARROW}${NC} Checking the firewall and port 443"
+        rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
+        grep -Fxq "ufw allow from $bridge_ip to any port 443 proto tcp comment 'Bridge XHTTP'" <<< "$rules" ||
+            error "The bridge firewall rule is missing"
+        if grep -Eq '^ufw allow 443/tcp([[:space:]]|$)' <<< "$rules"; then
+            error "The general HTTPS firewall rule is still present"
+        fi
+        listeners=$(ss -H -ltnp 'sport = :443') || error "Failed to check port 443"
+        [[ "$listeners" == *'"nginx"'* ]] || error "Nginx is not listening on port 443"
+        echo -e "${GREEN}${CHECK}${NC} XHTTP configuration already applied"
+        return 0
     fi
     [ ! -e "$STATE_DIR" ] || error "An unfinished configuration exists. Run Restore first."
-    local listeners
+
     listeners=$(ss -H -ltn 'sport = :10000') || error "Failed to check port 10000"
     [[ "$listeners" == *127.0.0.1:10000* ]] || error "Xray must listen on 127.0.0.1:10000"
     listeners=$(ss -H -ltn 'sport = :443') || error "Failed to check port 443"
@@ -164,15 +308,7 @@ configure_node() {
 
     echo -e "${CYAN}${INFO}${NC} Configuring XHTTP on the node..."
     echo -e "${GRAY}  ${ARROW}${NC} Saving Nginx configuration and firewall rules"
-    mkdir -m 700 "$STATE_DIR" &&
-        cp -p "$NGINX_CONF" "$STATE_DIR/nginx.before" &&
-        printf '%s\n' "$rules" > "$STATE_DIR/ufw.before" &&
-        printf '%s\n' "$domain" > "$STATE_DIR/domain" &&
-        printf '%s\n' "$bridge_ip" > "$STATE_DIR/bridge-ip" ||
-        error "Failed to save node configuration"
-    cp "$STATE_DIR/nginx.before" "$STATE_DIR/nginx.after" &&
-        generate_nginx_config "$domain" "$bridge_ip" "$cert_path" >> "$STATE_DIR/nginx.after" ||
-        error "Failed to generate Nginx configuration"
+    save_node_backup "$domain" "$bridge_ip" "$cert_path" "$rules"
 
     echo -e "${GRAY}  ${ARROW}${NC} Restricting port 443 to the bridge"
     ufw allow from "$bridge_ip" to any port 443 proto tcp comment 'Bridge XHTTP' >&2 &&
@@ -180,24 +316,50 @@ configure_node() {
         error "Failed to update UFW"
 
     echo -e "${GRAY}  ${ARROW}${NC} Applying Nginx configuration"
-    # Keep the inode used by the existing Docker bind mount.
-    cat "$STATE_DIR/nginx.after" > "$NGINX_CONF" &&
+    write_nginx_config "$STATE_DIR/nginx.after" &&
         reload_nginx &&
         wait_for_port open ||
         error "Failed to activate XHTTP"
-    touch "$STATE_DIR/configured" || error "Failed to record node configuration"
+    rm -f -- "$STATE_DIR/nginx-write-pending" && touch "$STATE_DIR/configured" ||
+        error "Failed to record node configuration"
     echo -e "${GREEN}${CHECK}${NC} XHTTP configured"
+
+    echo
+    echo -e "${PURPLE}========================${NC}"
+    echo -e "${GREEN}${CHECK}${NC} Configuration complete"
+    echo -e "${PURPLE}========================${NC}"
+    echo
 }
 
 restore_node() {
     local https_rule="ufw allow 443/tcp comment 'HTTPS'"
     local confirm bridge_ip bridge_rule rules
-    if [ ! -e "$STATE_DIR" ]; then
+    local interrupted_write=false
+    local recovery_file
+
+    echo
+    echo -e "${PURPLE}==========================${NC}"
+    echo -e "${WHITE}Restore Node Configuration${NC}"
+    echo -e "${PURPLE}==========================${NC}"
+    echo
+
+    # Older versions could leave an incomplete backup before changing the node.
+    if [ ! -e "$STATE_DIR" ] || {
+        [ -d "$STATE_DIR" ] && [ ! -e "$STATE_DIR/nginx.after" ] &&
+            [ ! -e "$STATE_DIR/configured" ] && [ ! -e "$STATE_DIR/nginx-write-pending" ]
+    }; then
+        echo -e "${CYAN}${INFO}${NC} Checking node configuration..."
+        echo -e "${GRAY}  ${ARROW}${NC} Checking Nginx configuration and firewall rules"
         rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
         if grep -Fq 'listen unix:/dev/shm/nginx.sock ssl proxy_protocol;' "$NGINX_CONF" &&
-            ! grep -Fq 'location ^~ /xhttp-lab/' "$NGINX_CONF" &&
+            ! grep -Fq 'location ^~ /api/v1/stream/ ' "$NGINX_CONF" &&
             grep -Fxq "$https_rule" <<< "$rules" &&
             ! grep -Fq "comment 'Bridge XHTTP'" <<< "$rules"; then
+            nginx_is_running || error "The remnawave-nginx service must be running"
+            if [ -d "$STATE_DIR" ]; then
+                echo -e "${GRAY}  ${ARROW}${NC} Removing the incomplete backup"
+                remove_saved_state "$STATE_DIR" || error "Failed to remove the incomplete backup"
+            fi
             rm -f -- "$APP_DIR/bridge-xhttp-errors.log" || error "Failed to remove the node error log"
             echo -e "${GREEN}${CHECK}${NC} Node configuration is already restored"
             return 0
@@ -207,19 +369,31 @@ restore_node() {
     [ -s "$STATE_DIR/nginx.before" ] && [ -s "$STATE_DIR/bridge-ip" ] &&
         grep -Fxq "$https_rule" "$STATE_DIR/ufw.before" ||
         error "Node backup not found"
+    [ -f "$NGINX_CONF" ] || error "Nginx configuration file is missing"
     bridge_ip=$(cat "$STATE_DIR/bridge-ip")
     bridge_rule="ufw allow from $bridge_ip to any port 443 proto tcp comment 'Bridge XHTTP'"
     if ! cmp -s "$NGINX_CONF" "$STATE_DIR/nginx.after" &&
         ! cmp -s "$NGINX_CONF" "$STATE_DIR/nginx.before"; then
-        error "Nginx configuration changed since setup. Review the backup in $STATE_DIR."
+        if [ -s "$NGINX_CONF" ] && [ ! -f "$STATE_DIR/nginx-write-pending" ]; then
+            error "Nginx configuration changed since setup. Review the backup in $STATE_DIR."
+        fi
+        interrupted_write=true
     fi
+
     echo -e "${YELLOW}${WARNING}${NC} Restoring the previous Nginx configuration and direct HTTPS access."
+    if [ "$interrupted_write" = true ]; then
+        echo -e "${YELLOW}${WARNING}${NC} The current Nginx file will be saved separately before restoring the backup."
+    fi
+    echo
     echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
-    read -r confirm
-    if [[ "$confirm" != y && "$confirm" != Y ]]; then
+    read -r confirm || confirm=""
+    confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
+    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
         echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+        echo
         return 0
     fi
+
     rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
     if grep -Fq "from $bridge_ip to any port 443" <<< "$rules" &&
         ! grep -Fxq "$bridge_rule" <<< "$rules"; then
@@ -232,11 +406,22 @@ restore_node() {
 
     echo
     echo -e "${CYAN}${INFO}${NC} Restoring node configuration..."
+    if [ "$interrupted_write" = true ]; then
+        recovery_file=$(mktemp "$APP_DIR/nginx.conf.interrupted.XXXXXX") || error "Failed to create a copy of the current Nginx file"
+        echo -e "${GRAY}  ${ARROW}${NC} Saving the current Nginx configuration to $recovery_file"
+        cp -- "$NGINX_CONF" "$recovery_file" || error "Failed to save the current Nginx configuration"
+    fi
     echo -e "${GRAY}  ${ARROW}${NC} Restoring and validating Nginx configuration"
-    cat "$STATE_DIR/nginx.before" > "$NGINX_CONF" &&
-        reload_nginx &&
-        wait_for_port closed ||
-        error "Failed to restore Nginx"
+    write_nginx_config "$STATE_DIR/nginx.before" || error "Failed to restore the Nginx configuration file"
+    if nginx_is_running; then
+        reload_nginx || error "Failed to reload Nginx"
+    else
+        echo -e "${GRAY}  ${ARROW}${NC} Starting Nginx"
+        docker compose start remnawave-nginx >&2 &&
+            docker compose exec -T remnawave-nginx nginx -t >&2 ||
+            error "Failed to start Nginx"
+    fi
+    wait_for_port closed || error "Failed to verify port 443 after restoring Nginx"
 
     echo -e "${GRAY}  ${ARROW}${NC} Restoring direct HTTPS access"
     if grep -Fxq "$bridge_rule" <<< "$rules"; then
@@ -247,11 +432,15 @@ restore_node() {
         ufw allow 443/tcp comment 'HTTPS' >&2 ||
             error "Failed to reopen port 443"
     fi
-    rm -f -- "$STATE_DIR/configured" "$STATE_DIR/domain" "$STATE_DIR/bridge-ip" \
-        "$STATE_DIR/nginx.before" "$STATE_DIR/nginx.after" "$STATE_DIR/ufw.before" "$STATE_DIR/errors.log" &&
-        rmdir "$STATE_DIR" || error "Failed to remove saved setup state"
+    remove_saved_state "$STATE_DIR" || error "Failed to remove saved setup state"
     rm -f -- "$APP_DIR/bridge-xhttp-errors.log" || error "Failed to remove the node error log"
     echo -e "${GREEN}${CHECK}${NC} Node configuration restored"
+
+    echo
+    echo -e "${PURPLE}======================${NC}"
+    echo -e "${GREEN}${CHECK}${NC} Restoration complete"
+    echo -e "${PURPLE}======================${NC}"
+    echo
 }
 
 #==================
@@ -260,6 +449,7 @@ restore_node() {
 
 main() {
     check_node
+
     case "${1:-}" in
         configure)
             [ "$#" -eq 3 ] || error "Usage: configure NODE_DOMAIN BRIDGE_IPV4"
@@ -269,25 +459,11 @@ main() {
             restore_node
             ;;
         "")
-            echo
-            echo -e "${PURPLE}===================${NC}"
-            echo -e "${WHITE}REMNAWAVE XHTTP EXIT${NC}"
-            echo -e "${PURPLE}===================${NC}"
-            echo
-            echo -e "${GREEN}1.${NC} Configure XHTTP"
-            echo -e "${RED}2.${NC} Restore previous configuration"
-            echo
-            local choice domain bridge_ip
-            echo -ne "${CYAN}Enter your choice: ${NC}"
-            read -r choice
+            local choice
+            show_main_menu
+            read -r choice || error "Failed to read input"
             case "$choice" in
-                1)
-                    echo -ne "${CYAN}Node domain: ${NC}"
-                    read -r domain
-                    echo -ne "${CYAN}Bridge IP: ${NC}"
-                    read -r bridge_ip
-                    configure_node "$domain" "$bridge_ip"
-                    ;;
+                1) configure_node ;;
                 2) restore_node ;;
                 *) error "Invalid option. Please enter 1-2." ;;
             esac

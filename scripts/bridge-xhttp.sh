@@ -35,11 +35,16 @@ validate_domain() {
 }
 
 validate_ip() {
-    local ip=$1
-    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        return 0
-    fi
-    return 1
+    local ip="$1"
+    local octet
+    local -a octets
+
+    [[ "$ip" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+    IFS=. read -r -a octets <<< "$ip"
+    for octet in "${octets[@]}"; do
+        ((octet <= 255)) || return 1
+    done
+    return 0
 }
 
 #========================
@@ -148,8 +153,8 @@ input_node_domain() {
 }
 
 get_bridge_ip() {
-    BRIDGE_IP=$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org)
-    if ! validate_ip "$BRIDGE_IP"; then
+    if ! BRIDGE_IP=$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org) ||
+        ! validate_ip "$BRIDGE_IP"; then
         error "Failed to detect bridge server IP"
     fi
     echo -e "${CYAN}Bridge IP: ${WHITE}${BRIDGE_IP}${NC}"
@@ -201,7 +206,7 @@ install_system_packages() {
                 touch "$DIR_BRIDGE/haproxy.enabled" || error "Failed to save HAProxy state"
             fi
         fi
-        cp -p "$HAPROXY_CONF" "$DIR_BRIDGE/haproxy.before" || error "Failed to save HAProxy configuration"
+        cp -p /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.before" || error "Failed to save HAProxy configuration"
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring UFW firewall"
@@ -250,8 +255,9 @@ load_credentials() {
 }
 
 input_bridge_settings() {
-    [ ! -e "$APP_DIR/docker-compose.yml" ] && [ ! -e "$APP_DIR/.env-node" ] &&
-        [ ! -e "$APP_DIR/nginx.conf" ] && [ ! -e "$RENEW_HOOK" ] ||
+    [ ! -e /opt/remnanode/docker-compose.yml ] && [ ! -e /opt/remnanode/.env-node ] &&
+        [ ! -e /opt/remnanode/nginx.conf ] &&
+        [ ! -e /etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge ] ||
         error "An existing Remnawave node or renewal hook is already configured on this server"
     input_panel_url
     read_input PANEL_IP "Panel IP address: "
@@ -271,17 +277,12 @@ input_bridge_settings() {
 # BRIDGE CONFIGURATION
 #=====================
 
-APP_DIR="/opt/remnanode"
-HAPROXY_CONF="/etc/haproxy/haproxy.cfg"
 NODE_VERSION="3.2.2"
-CERTBOT_CREDENTIALS="$HOME/.secrets/certbot/cloudflare.ini"
-RENEW_HOOK="/etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge"
-EDITOR_URL="https://raw.githubusercontent.com/supermegaelf/rm-files/${BRIDGE_XHTTP_REF:-main}/scripts/bridge-xhttp-edit.sh"
 
 state_file() {
     local file="$1"
     shift
-    printf '%s\n' "$1" > "$file.tmp" && mv -f -- "$file.tmp" "$file"
+    printf '%s\n' "$1" > "$file.tmp" && mv -fT -- "$file.tmp" "$file"
 }
 
 read_state() {
@@ -294,10 +295,16 @@ api_request() {
     local method="$1"
     local path="$2"
     local body="${3:-}"
-    local args=(-fsS --connect-timeout 5 --max-time 25 -X "$method"
+    local include_status="${4:-false}"
+    local args=(-sS --connect-timeout 5 --max-time 25 -X "$method"
         -H "Authorization: Bearer $API_TOKEN"
         -H 'Content-Type: application/json'
         -H 'X-Remnawave-Client-Type: browser')
+    if [ "$include_status" = true ]; then
+        args+=(-w '\n%{http_code}')
+    else
+        args+=(-f)
+    fi
     if [ -n "$body" ]; then
         args+=(-d "$body")
     fi
@@ -314,28 +321,132 @@ api_write() {
     response=$(api_request "$1" "$2" "$3") && jq -ce '.response | select(. != null and . != false)' <<< "$response"
 }
 
+find_panel_objects() {
+    local path="$1"
+    local request="$2"
+    local name response
+    name=$(jq -er '.name // .username' <<< "$request") || return 1
+    if [ "$path" = /api/users ]; then
+        response=$(api_request GET "$path/by-username/$name" '' true) || return 1
+        case "${response##*$'\n'}" in
+            404) printf '[]\n' ;;
+            200) jq -ce --arg name "$name" '.response | select(.username == $name) | [.]' <<< "${response%$'\n'*}" ;;
+            *) printf 'User lookup returned HTTP %s\n' "${response##*$'\n'}" >&2; return 1 ;;
+        esac
+        return $?
+    fi
+
+    response=$(api_read "$path") || return 1
+    jq -ce --arg path "$path" --arg name "$name" '
+        if $path == "/api/config-profiles" then .configProfiles
+        elif $path == "/api/internal-squads" then .internalSquads
+        else . end |
+        select(type == "array") | map(select(.name == $name))
+    ' <<< "$response"
+}
+
+panel_object_id() {
+    local path="$1"
+    local object="$2"
+    jq -er --arg path "$path" '
+        if $path == "/api/users" then .id // .uuid else .uuid end |
+        select((type == "number" and . > 0) or (type == "string" and length > 0))
+    ' <<< "$object"
+}
+
+recover_panel_object() {
+    local path="$1"
+    local request="$2"
+    local objects="$3"
+    local object
+
+    object=$(jq -ce --arg path "$path" --argjson expected "$request" '
+        def ids: map(.uuid) | sort;
+        select(length == 1) | .[0] |
+        select(
+            if $path == "/api/config-profiles" then .config == $expected.config
+            elif $path == "/api/internal-squads" then (.inbounds | ids) == ($expected.inbounds | sort)
+            elif $path == "/api/nodes" then
+                .address == $expected.address and .port == $expected.port and .countryCode == $expected.countryCode and
+                .configProfile.activeConfigProfileUuid == $expected.configProfile.activeConfigProfileUuid and
+                (.configProfile.activeInbounds | ids) == ($expected.configProfile.activeInbounds | sort)
+            else
+                .status == $expected.status and .trafficLimitBytes == $expected.trafficLimitBytes and
+                (.expireAt | sub("\\.0+Z$"; "Z")) == $expected.expireAt and
+                (.activeInternalSquads | ids) == ($expected.activeInternalSquads | sort)
+            end
+        )
+    ' <<< "$objects") || {
+        printf 'Existing panel object does not uniquely match the saved request for %s\n' "$path" >&2
+        return 1
+    }
+    panel_object_id "$path" "$object"
+}
+
 create_object() {
     local file="$1"
     local path="$2"
     local body="$3"
-    local result object_id
+    local fallback_name="${4:-}"
+    local intent="$file.request"
+    local objects result object_id
     if [ -s "$file" ]; then
-        return 0
+        rm -f -- "$intent"
+        return $?
     fi
-    result=$(api_write POST "$path" "$body") &&
-        object_id=$(jq -er --arg path "$path" '
-            if $path == "/api/users" then .id // .uuid else .uuid end |
-            select(type == "number" or (type == "string" and length > 0))
-        ' <<< "$result") &&
-        state_file "$file" "$object_id"
+    objects=$(find_panel_objects "$path" "$body") || return 1
+    if [ -s "$intent" ]; then
+        if [ "$(cat "$intent")" != "$body" ]; then
+            printf 'Saved creation request differs for %s\n' "$path" >&2
+            return 1
+        fi
+    else
+        if [ "$objects" != '[]' ] && [ -n "$fallback_name" ]; then
+            body=$(jq -ce --arg name "$fallback_name" '.name = $name' <<< "$body") &&
+                objects=$(find_panel_objects "$path" "$body") || return 1
+        fi
+        if [ "$objects" != '[]' ]; then
+            printf 'A panel object already uses the requested name for %s\n' "$path" >&2
+            return 1
+        fi
+        state_file "$intent" "$body" || return 1
+    fi
+
+    if [ "$objects" = '[]' ]; then
+        result=$(api_write POST "$path" "$body") &&
+            object_id=$(panel_object_id "$path" "$result") || return 1
+    else
+        object_id=$(recover_panel_object "$path" "$body" "$objects") || return 1
+    fi
+    state_file "$file" "$object_id" && rm -f -- "$intent"
+}
+
+read_panel_object_id() {
+    local path="$1"
+    local file="$2"
+    local intent="$file.request"
+    local uuid request objects
+    uuid=$(read_state "$file") || return 1
+    if [ -z "$uuid" ] && [ -s "$intent" ]; then
+        request=$(cat "$intent") && objects=$(find_panel_objects "$path" "$request") || return 1
+        if [ "$objects" = '[]' ]; then
+            return 0
+        fi
+        uuid=$(recover_panel_object "$path" "$request" "$objects") || return 1
+        state_file "$file" "$uuid" || return 1
+    fi
+    printf '%s\n' "$uuid"
 }
 
 delete_object() {
     local path="$1"
     local file="$2"
     local uuid status
-    uuid=$(read_state "$file")
-    [ -n "$uuid" ] || return 0
+    uuid=$(read_panel_object_id "$path" "$file") || return 1
+    if [ -z "$uuid" ]; then
+        rm -f -- "$file.request"
+        return $?
+    fi
     status=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 25 --request DELETE \
         -H "Authorization: Bearer $API_TOKEN" \
         -H 'X-Remnawave-Client-Type: browser' "$PANEL_URL$path/$uuid") || return 1
@@ -343,7 +454,7 @@ delete_object() {
         printf 'DELETE %s returned HTTP %s\n' "$path" "$status" >&2
         return 1
     fi
-    rm -f -- "$file"
+    rm -f -- "$file" "$file.request"
 }
 
 assign_profile() {
@@ -401,7 +512,7 @@ generate_xray_config() {
          routing:{domainStrategy:"IPIfNonMatch",rules:[{type:"field",ip:private_ips,outboundTag:"BLOCK"}]}}
         | if $role == "exit" then
             .inbounds = [inbound("EXIT_IN";10000;{
-                network:"xhttp",security:"none",xhttpSettings:{path:"/xhttp-lab/",mode:"auto"}
+                network:"xhttp",security:"none",xhttpSettings:{path:"/api/v1/stream/",mode:"auto"}
             })] |
             .outbounds += [{tag:"DIRECT",protocol:"freedom",settings:{},
                 streamSettings:{sockopt:{domainStrategy:"UseIPv4"}}}] |
@@ -414,25 +525,25 @@ generate_xray_config() {
                 settings:{vnext:[{address:.ip,port:443,users:[{id:$user,encryption:"none"}]}]},
                 streamSettings:{network:"xhttp",security:"tls",
                     tlsSettings:{serverName:.domain,alpn:["h2"]},
-                    xhttpSettings:{host:.domain,mode:"packet-up",path:"/xhttp-lab/"}}}] |
+                    xhttpSettings:{host:.domain,mode:"packet-up",path:"/api/v1/stream/"}}}] |
             .routing.rules += [$routes[] | route(.inbound;.outbound)]
           end
     '
 }
 
-list_routes() {
-    local excluded="${1:-}"
+list_routes() (
+    set -o pipefail
     local file
     for file in "$DIR_BRIDGE"/nodes/*/route.json; do
-        [ -f "$file" ] && [ "$(dirname "$file")" != "$excluded" ] || continue
+        [ -f "$file" ] && [ ! -f "${file%/*}/removal-pending" ] || continue
         cat "$file" || return 1
     done | jq -sc '.'
-}
+)
 
 write_bridge_nginx() {
     local routes="$1"
     local path port
-    install -d -m 755 "$APP_DIR" || return 1
+    install -d -m 755 /opt/remnanode || return 1
     {
         cat <<'EOF'
 map $http_upgrade $connection_upgrade {
@@ -473,14 +584,14 @@ EOF
 EOF
     } > "$DIR_BRIDGE/nginx.next" || return 1
     # Preserve the inode mounted in the container.
-    cat "$DIR_BRIDGE/nginx.next" > "$APP_DIR/nginx.conf"
+    cat "$DIR_BRIDGE/nginx.next" > /opt/remnanode/nginx.conf
 }
 
 write_bridge_compose() {
     local secret="$1"
-    install -d -m 755 "$APP_DIR" || return 1
-    printf '### APP ###\nNODE_PORT=2222\n\n### XRAY ###\nSECRET_KEY=%s\n' "$secret" > "$APP_DIR/.env-node" || return 1
-    cat > "$APP_DIR/docker-compose.yml" <<EOF
+    install -d -m 755 /opt/remnanode || return 1
+    printf '### APP ###\nNODE_PORT=2222\n\n### XRAY ###\nSECRET_KEY=%s\n' "$secret" > /opt/remnanode/.env-node || return 1
+    cat > /opt/remnanode/docker-compose.yml <<EOF
 services:
   remnawave-nginx:
     image: nginx:1.28
@@ -531,7 +642,7 @@ EOF
 }
 
 reload_bridge_nginx() {
-    (cd "$APP_DIR" && docker compose exec -T remnawave-nginx nginx -t &&
+    (cd /opt/remnanode && docker compose exec -T remnawave-nginx nginx -t &&
         docker compose exec -T remnawave-nginx nginx -s reload) >&2
 }
 
@@ -554,37 +665,29 @@ input_cloudflare_credentials() {
         read_input CERT_EMAIL "Cloudflare Email: "
     done
     local api_key
-    if [ -s "$CERTBOT_CREDENTIALS" ]; then
-        local saved_credentials
-        local old_key_pattern='^dns_cloudflare_api_token = ([[:xdigit:]]{37})$'
-        saved_credentials=$(< "$CERTBOT_CREDENTIALS") || return 1
-        # Recover a Global API Key saved in the token field by the previous installer.
-        [[ "$saved_credentials" =~ $old_key_pattern ]] || return 0
-        api_key="${BASH_REMATCH[1]}"
-    else
+    read_input api_key "Cloudflare API Key: "
+    while [ -z "$api_key" ]; do
+        echo -e "${RED}${CROSS}${NC} Cloudflare API Key cannot be empty!"
+        echo
         read_input api_key "Cloudflare API Key: "
-        while [[ ! "$api_key" =~ ^[a-zA-Z0-9_-]+$ ]]; do
-            echo -e "${RED}${CROSS}${NC} Invalid Cloudflare API Key!"
-            echo
-            read_input api_key "Cloudflare API Key: "
-        done
-    fi
+    done
 
-    install -d -m 700 "$(dirname "$CERTBOT_CREDENTIALS")" &&
-        state_file "$CERTBOT_CREDENTIALS" "$(printf 'dns_cloudflare_email = %s\ndns_cloudflare_api_key = %s' "$CERT_EMAIL" "$api_key")" &&
-        chmod 600 "$CERTBOT_CREDENTIALS"
+    install -d -m 700 "$HOME/.secrets/certbot" &&
+        state_file "$HOME/.secrets/certbot/cloudflare.ini" \
+            "$(printf 'dns_cloudflare_email = %s\ndns_cloudflare_api_key = %s' "$CERT_EMAIL" "$api_key")" &&
+        chmod 600 "$HOME/.secrets/certbot/cloudflare.ini"
 }
 
 configure_certificate() {
     if has_bridge_certificate; then
         return 0
     fi
-    if [ -z "${CERT_EMAIL:-}" ] || [ ! -s "$CERTBOT_CREDENTIALS" ]; then
+    if [ -z "${CERT_EMAIL:-}" ] || [ ! -s "$HOME/.secrets/certbot/cloudflare.ini" ]; then
         printf '%s\n' 'Cloudflare credentials are missing.' >&2
         return 1
     fi
 
-    certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CERTBOT_CREDENTIALS" \
+    certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$HOME/.secrets/certbot/cloudflare.ini" \
         --dns-cloudflare-propagation-seconds 30 \
         -d "$CERT_DOMAIN" -d "*.$CERT_DOMAIN" \
         --email "$CERT_EMAIL" --agree-tos --non-interactive --key-type ecdsa --elliptic-curve secp384r1 >&2
@@ -592,14 +695,14 @@ configure_certificate() {
 
 configure_renewal() {
     install -d /etc/letsencrypt/renewal-hooks/deploy || return 1
-    cat > "$RENEW_HOOK" <<EOF
+    cat > /etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge <<EOF
 #!/bin/bash
 
 [ "\$RENEWED_LINEAGE" = "/etc/letsencrypt/live/$CERT_DOMAIN" ] || exit 0
 cd /opt/remnanode &&
     docker compose up -d --no-deps --pull never --force-recreate remnawave-nginx
 EOF
-    chmod 750 "$RENEW_HOOK" && touch "$DIR_BRIDGE/renewal.owned"
+    chmod 750 /etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge && touch "$DIR_BRIDGE/renewal.owned"
 }
 
 #==================
@@ -608,7 +711,7 @@ EOF
 
 generate_haproxy_config() {
     local source="$DIR_BRIDGE/haproxy.before"
-    if ! cmp -s "$HAPROXY_CONF" "$source" && ! cmp -s "$HAPROXY_CONF" "$DIR_BRIDGE/haproxy.next"; then
+    if ! cmp -s /etc/haproxy/haproxy.cfg "$source" && ! cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.next"; then
         error "HAProxy configuration changed since setup"
     fi
     if ! grep -Eq '^frontend[[:space:]]+main_front([[:space:]]|$)' "$source"; then
@@ -654,7 +757,7 @@ backend xhttp_bridge_backend
 EOF
     echo -e "${GRAY}  ${ARROW}${NC} Validating configuration"
     haproxy -c -f "$DIR_BRIDGE/haproxy.next" >&2 &&
-        cp -- "$DIR_BRIDGE/haproxy.next" "$HAPROXY_CONF"
+        cp -- "$DIR_BRIDGE/haproxy.next" /etc/haproxy/haproxy.cfg
 }
 
 reload_haproxy() {
@@ -671,7 +774,7 @@ reload_haproxy() {
 
 snapshot_exit() {
     local dir="$1"
-    local nodes hosts node host squads inbound_uuid
+    local nodes hosts node host squads inbound_uuid profile_uuid
     nodes=$(api_read /api/nodes) && hosts=$(api_read /api/hosts) &&
         squads=$(api_read /api/internal-squads) || error "Failed to fetch node, hosts or squads"
     node=$(jq -ce --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" '
@@ -681,13 +784,19 @@ snapshot_exit() {
         select(.configProfile.activeInbounds[0] | .security == "reality" and .port == 443)
     ' <<< "$nodes") || error "Expected one connected Reality node installed by install.sh"
     inbound_uuid=$(jq -r '.configProfile.activeInbounds[0].uuid' <<< "$node")
-    host=$(jq -ce --arg inbound "$inbound_uuid" --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" '
+    profile_uuid=$(jq -er '.configProfile.activeConfigProfileUuid' <<< "$node") ||
+        error "Original node profile not found"
+    host=$(jq -ce --arg inbound "$inbound_uuid" --arg profile "$profile_uuid" --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" '
         [.[] | select(.inbound.configProfileInboundUuid == $inbound) |
-         select(.address == $domain or .address == $ip or .sni == $domain)] |
+         select(.inbound.configProfileUuid == $profile and (.address == $domain or .address == $ip)) |
+         select(.port == 443 and .securityLayer == "DEFAULT" and .sni == $domain) |
+         select((.path // "") == "" and (.host // "") == "" and (.alpn // "") == "") |
+         select((.remark // "" | test("cdn"; "i") | not) and (.mapper == null or .mapper == {}))] |
         select(length == 1) | .[0] |
-        select(.port == 443 and .securityLayer == "DEFAULT") |
-        select(.mapper == null or .mapper == {})
+        select(.uuid | type == "string" and length > 0)
     ' <<< "$hosts") || error "Expected one matching direct Reality host"
+    check_reality_host_dependencies "$hosts" "$(jq -r '.uuid' <<< "$host")" "$inbound_uuid" "$NODE_DOMAIN" "$NODE_IP" ||
+        error "Another host may depend on the original node inbound"
     local access
     access=$(jq -ce --arg inbound "$inbound_uuid" \
         '[.internalSquads[] | select(any(.inbounds[]; .uuid == $inbound)) | .uuid] | select(length > 0)' <<< "$squads") ||
@@ -695,7 +804,7 @@ snapshot_exit() {
     mkdir -p "$dir" &&
         state_file "$dir/host.json" "$(jq -c '{uuid,inbound,address,port,path,sni,host,alpn,securityLayer,overrideSniFromAddress,keepSniBlank}' <<< "$host")" &&
         state_file "$dir/squads.json" "$access" &&
-        state_file "$dir/node.json" "$(jq -c --arg ip "$NODE_IP" '{uuid,ip:$ip,profile:.configProfile.activeConfigProfileUuid,inbounds:[.configProfile.activeInbounds[].uuid]}' <<< "$node")" ||
+        state_file "$dir/node.json" "$(jq -c --arg ip "$NODE_IP" '{uuid,ip:$ip,address,profile:.configProfile.activeConfigProfileUuid,inbounds:[.configProfile.activeInbounds[].uuid]}' <<< "$node")" ||
         error "Failed to save node state"
 }
 
@@ -704,10 +813,16 @@ ensure_exit_profile() {
     local domain="${NODE_DOMAIN//./-}"
     local config body id node_uuid
     node_uuid=$(jq -er '.uuid' "$dir/node.json") || return 1
-    local name="ExitConfig-${domain:0:10}-${node_uuid:0:8}"
+    local name="ExitConfig-$domain"
+    local fallback_name="ExitConfig-${domain:0:10}-${node_uuid:0:8}"
+    if [ -s "$dir/exit-profile.request" ]; then
+        name=$(jq -er '.name' "$dir/exit-profile.request") || return 1
+    elif [ "${#name}" -gt 30 ]; then
+        name="$fallback_name"
+    fi
     config=$(generate_xray_config exit '[]') || return 1
     body=$(jq -cn --arg name "$name" --argjson config "$config" '{name:$name,config:$config}') || return 1
-    create_object "$dir/exit-profile" /api/config-profiles "$body" || return 1
+    create_object "$dir/exit-profile" /api/config-profiles "$body" "$fallback_name" || return 1
     id=$(read_state "$dir/exit-profile")
     api_read "/api/config-profiles/$id" | jq -er '.inbounds[] | select(.tag=="EXIT_IN") | .uuid'
 }
@@ -732,21 +847,48 @@ ensure_backend_user() {
 save_bridge_route() {
     local dir="$1"
     [ ! -s "$dir/route.json" ] || return 0
+    local base_port=10000
     local routes index route listeners
     routes=$(list_routes) || return 1
     listeners=$(ss -H -ltn) || return 1
     index=0
-    while jq -e --argjson port "$((10080 + index))" 'any(.[]; .port == $port)' <<< "$routes" > /dev/null ||
-        awk -v port="$((10080 + index))" '$4 ~ (":" port "$") { found=1 } END { exit !found }' <<< "$listeners"; do
+    while jq -e --argjson port "$((base_port + index))" --argjson i "$index" '
+        (if $i == 0 then "BRIDGE_IN" else "BRIDGE_IN_\($i)" end) as $tag |
+        any(.[]; .port == $port or .inbound == $tag)
+    ' <<< "$routes" > /dev/null ||
+        awk -v port="$((base_port + index))" '$4 ~ (":" port "$") { found=1 } END { exit !found }' <<< "$listeners"; do
         index=$((index + 1))
         [ "$index" -lt 100 ] || return 1
     done
-    route=$(jq -cn --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" --argjson i "$index" '
-        {domain:$domain,ip:$ip,port:(10080+$i),
+    route=$(jq -cn --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" \
+        --argjson i "$index" --argjson port "$((base_port + index))" '
+        {domain:$domain,ip:$ip,port:$port,
          inbound:(if $i == 0 then "BRIDGE_IN" else "BRIDGE_IN_" + ($i|tostring) end),
          outbound:(if $i == 0 then "TO_EXIT" else "TO_EXIT_" + ($i|tostring) end),
-         path:(if $i == 0 then "/ws-lab/" else "/ws-" + $domain + "/" end)}
+         path:(if $i == 0 then "/api/v1/gateway/" else "/api/v1/gateway/" + $domain + "/" end)}
     ') && state_file "$dir/route.json" "$route"
+}
+
+verify_bridge_profile_hosts() {
+    local profile="$1"
+    local hosts uuids uuid file dir
+
+    hosts=$(api_read /api/hosts) &&
+        uuids=$(jq -er --arg profile "$profile" '
+            select(type == "array") |
+            [.[] | select(.inbound.configProfileUuid == $profile) | .uuid] |
+            select(all(.[]; type == "string" and length > 0)) | join("\n")
+        ' <<< "$hosts") || return 1
+    while IFS= read -r uuid; do
+        [ -n "$uuid" ] || continue
+        dir=""
+        for file in "$DIR_BRIDGE"/nodes/*/host.json; do
+            [ -f "$file" ] && [ "$(jq -r '.uuid' "$file")" = "$uuid" ] || continue
+            dir="${file%/*}"
+            break
+        done
+        [ -n "$dir" ] && verify_saved_host "$dir" || return 1
+    done <<< "$uuids"
 }
 
 update_bridge_profile() {
@@ -755,6 +897,7 @@ update_bridge_profile() {
     config=$(generate_xray_config bridge "$routes" "$(read_state "$DIR_BRIDGE/backend-vless")") || return 1
     profile=$(read_state "$DIR_BRIDGE/bridge-profile")
     if [ -n "$profile" ]; then
+        verify_bridge_profile_hosts "$profile" || error "Another host is using the bridge profile"
         body=$(jq -cn --arg uuid "$profile" --argjson config "$config" '{uuid:$uuid,config:$config}') || return 1
         api_write PATCH /api/config-profiles "$body"
     else
@@ -779,18 +922,117 @@ activate_bridge_inbounds() {
     fi
 }
 
-update_panel_host() {
+build_bridge_host() {
     local dir="$1"
     local inbound_uuid="$2"
-    local host path
+    local path
     path=$(jq -er '.path' "$dir/route.json") || return 1
-    host=$(jq -ce \
+    jq -ce \
         --arg profile "$(read_state "$DIR_BRIDGE/bridge-profile")" \
         --arg inbound "$inbound_uuid" --arg address "$BRIDGE_IP" --arg domain "$BRIDGE_DOMAIN" --arg path "$path" '
         . + {inbound:{configProfileUuid:$profile,configProfileInboundUuid:$inbound},
              address:$address,port:443,sni:$domain,host:$domain,path:$path,
              alpn:"http/1.1",securityLayer:"TLS",overrideSniFromAddress:false,keepSniBlank:false}
-    ' "$dir/host.json") || return 1
+    ' "$dir/host.json"
+}
+
+check_reality_host_dependencies() {
+    local hosts="$1"
+    local host_uuid="$2"
+    local inbound_uuid="$3"
+    local domain="$4"
+    local ip="$5"
+
+    jq -e --arg uuid "$host_uuid" --arg inbound "$inbound_uuid" --arg domain "$domain" --arg ip "$ip" '
+        type == "array" and all(.[];
+            .uuid == $uuid or .inbound.configProfileInboundUuid != $inbound or
+            (.address != $domain and .address != $ip and .sni == .address and
+             .port == 443 and .securityLayer == "DEFAULT" and
+             (.path // "") == "" and (.host // "") == "" and (.alpn // "") == "" and
+             (.remark // "" | test("cdn"; "i") | not) and (.mapper == null or .mapper == {}))
+        )
+    ' <<< "$hosts" > /dev/null
+}
+
+verify_original_inbound() {
+    local dir="$1"
+    local domain="$2"
+    local ip="$3"
+    local original_inbound host_uuid hosts
+
+    original_inbound=$(jq -er '.inbounds[0]' "$dir/node.json") &&
+        host_uuid=$(jq -er '.uuid' "$dir/host.json") &&
+        hosts=$(api_read /api/hosts) &&
+        check_reality_host_dependencies "$hosts" "$host_uuid" "$original_inbound" "$domain" "$ip" ||
+        error "Another host may depend on the original node inbound"
+}
+
+verify_saved_host() {
+    local dir="$1"
+    local original current bridge='null' uuid inbound_uuid
+
+    original=$(jq -ce --slurpfile route "$dir/route.json" --slurpfile node "$dir/node.json" '
+        select(.address == $route[0].domain or .address == $route[0].ip) |
+        select(.sni == $route[0].domain and .port == 443 and .securityLayer == "DEFAULT") |
+        select((.path // "") == "" and (.host // "") == "" and (.alpn // "") == "") |
+        select(.inbound.configProfileUuid == $node[0].profile and
+               .inbound.configProfileInboundUuid == $node[0].inbounds[0])
+    ' "$dir/host.json") || error "The saved host is not a direct Reality host"
+    uuid=$(jq -er '.uuid | select(type == "string" and length > 0)' <<< "$original") ||
+        error "Saved host UUID not found"
+    current=$(api_read "/api/hosts/$uuid") || error "Failed to verify the current host in the panel"
+    inbound_uuid=$(read_state "$dir/bridge-inbound") || return 1
+    if [ -n "$inbound_uuid" ] && [ -s "$DIR_BRIDGE/bridge-profile" ]; then
+        bridge=$(build_bridge_host "$dir" "$inbound_uuid") || return 1
+    fi
+
+    jq -e --argjson original "$original" --argjson bridge "$bridge" '
+        def settings:
+            {uuid, address, port, inbound: (.inbound | {configProfileUuid, configProfileInboundUuid}),
+             sni: (.sni // ""), host: (.host // ""), path: (.path // ""), alpn: (.alpn // ""),
+             securityLayer, overrideSniFromAddress: (.overrideSniFromAddress // false),
+             keepSniBlank: (.keepSniBlank // false)};
+        select((.remark // "" | test("cdn"; "i") | not) and (.mapper == null or .mapper == {})) |
+        settings as $current |
+        $current == ($original | settings) or ($bridge != null and $current == ($bridge | settings))
+    ' <<< "$current" > /dev/null || error "The saved host has changed or belongs to a CDN"
+}
+
+check_inbound_hosts() {
+    local inbound="$1"
+    local allowed_host="${2:-}"
+    local hosts
+    [ -n "$inbound" ] || return 0
+    hosts=$(api_read /api/hosts) || return 1
+    jq -e --arg inbound "$inbound" --arg allowed "$allowed_host" '
+        type == "array" and all(.[]; .uuid == $allowed or .inbound.configProfileInboundUuid != $inbound)
+    ' <<< "$hosts" > /dev/null
+}
+
+verify_exit_profile() {
+    local dir="$1"
+    local saved current node_uuid domain exit_profile exit_inbound
+    saved=$(cat "$dir/node.json") || return 1
+    node_uuid=$(jq -er '.uuid' <<< "$saved") || return 1
+    domain=$(jq -er '.domain' "$dir/route.json") || return 1
+    current=$(api_read "/api/nodes/$node_uuid") || return 1
+    exit_profile=$(read_state "$dir/exit-profile") && exit_inbound=$(read_state "$dir/exit-inbound") || return 1
+    jq -e --argjson saved "$saved" --arg domain "$domain" --arg profile "$exit_profile" --arg inbound "$exit_inbound" '
+        select(.uuid == $saved.uuid and
+            (if $saved.address then .address == $saved.address
+             else .address == $saved.ip or .address == $domain end)) |
+        .configProfile | (.activeInbounds | map(.uuid)) as $inbounds |
+        (.activeConfigProfileUuid == $saved.profile and $inbounds == $saved.inbounds) or
+        ($profile != "" and $inbound != "" and .activeConfigProfileUuid == $profile and $inbounds == [$inbound])
+    ' <<< "$current" > /dev/null
+}
+
+update_panel_host() {
+    local dir="$1"
+    local inbound_uuid="$2"
+    local host
+    verify_saved_host "$dir" || return 1
+    host=$(build_bridge_host "$dir" "$inbound_uuid") || return 1
     echo -e "${CYAN}${INFO}${NC} Updating host in panel..."
     echo -e "${GRAY}  ${ARROW}${NC} Setting address=${BRIDGE_IP}, sni=${BRIDGE_DOMAIN}"
     api_write PATCH /api/hosts "$host" > /dev/null || return 1
@@ -800,6 +1042,7 @@ update_panel_host() {
 restore_panel_host() {
     local dir="$1"
     local host
+    verify_saved_host "$dir" || return 1
     host=$(jq -ce 'del(
         (.overrideSniFromAddress | select(. == null)),
         (.keepSniBlank | select(. == null))
@@ -813,16 +1056,17 @@ restore_panel_host() {
 #======================
 
 print_node_command() {
-    local operation="$1"
-    local domain="$2"
-    local ip="$3"
-    local args="$operation"
-    if [ "$operation" = configure ]; then
-        args+=" $domain $BRIDGE_IP"
+    local domain="$1"
+    local ip="$2"
+    local bridge_ip="${3:-}"
+    local arguments=""
+
+    if [ -n "$bridge_ip" ]; then
+        arguments=" configure $domain $bridge_ip"
     fi
     echo -e "${YELLOW}${WARNING} Action required${NC}"
-    echo -e "${CYAN}On \"$domain\" node ($ip), run:${NC}"
-    echo -e "${WHITE}bash <(curl -fsSL $EDITOR_URL) $args${NC}"
+    echo -e "${CYAN}On \"$ip\" node ($domain), run:${NC}"
+    echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/${BRIDGE_XHTTP_REF:-main}/scripts/bridge-xhttp-edit.sh)${arguments}${NC}"
 }
 
 check_exit_https() {
@@ -848,7 +1092,7 @@ check_xhttp_exit() (
                 settings:{auth:"noauth"}}] |
             .outbounds = [.outbounds[1]] | del(.routing)
         ') || return 1
-    cd "$APP_DIR" || return 1
+    cd /opt/remnanode || return 1
     # Run a bounded client in the existing container and keep its SOCKS port local.
     docker compose exec -T remnanode sh -c '
         umask 077
@@ -876,6 +1120,7 @@ check_xhttp_exit() (
 setup_exit() {
     local dir="$DIR_BRIDGE/nodes/$NODE_DOMAIN"
     local operation="${1:-Preparing XHTTP bridge}"
+    [ ! -f "$dir/removal-pending" ] || error "Finish removing this node before adding it again"
     if [ -f "$dir/active" ]; then
         error "Node domain $NODE_DOMAIN is already configured"
     fi
@@ -889,6 +1134,9 @@ setup_exit() {
     fi
     local exit_inbound service_uuid routes profile bridge_inbound node_uuid squad confirm
     save_bridge_route "$dir" || error "Failed to save the bridge route"
+    verify_saved_host "$dir" && verify_exit_profile "$dir" ||
+        error "The exit node or profile has changed since setup"
+    verify_original_inbound "$dir" "$NODE_DOMAIN" "$NODE_IP"
     echo -e "${GRAY}  ${ARROW}${NC} Preparing the XHTTP exit profile"
     exit_inbound=$(ensure_exit_profile "$dir") || error "Failed to prepare the exit profile"
     state_file "$dir/exit-inbound" "$exit_inbound" || error "Failed to save the exit inbound"
@@ -912,7 +1160,7 @@ setup_exit() {
         touch "$DIR_BRIDGE/containers.owned" && write_bridge_compose "$secret" ||
             error "Failed to write Docker Compose configuration"
         echo -e "${GRAY}  ${ARROW}${NC} Starting bridge services"
-        (cd "$APP_DIR" && docker compose config -q && docker compose up -d) >&2 ||
+        (cd /opt/remnanode && docker compose config -q && docker compose up -d) >&2 ||
             error "Failed to start bridge services"
         touch "$DIR_BRIDGE/containers" || error "Failed to save bridge service state"
     else
@@ -923,12 +1171,15 @@ setup_exit() {
         error "The panel cannot reach the bridge inbound"
 
     node_uuid=$(jq -er '.uuid' "$dir/node.json") || error "Saved node UUID not found"
+    verify_original_inbound "$dir" "$NODE_DOMAIN" "$NODE_IP"
+    verify_saved_host "$dir" && verify_exit_profile "$dir" ||
+        error "The exit node or profile has changed since setup"
     assign_profile "$node_uuid" "$(read_state "$dir/exit-profile")" "$(jq -cn --arg id "$exit_inbound" '[$id]')" &&
         wait_for_inbound "$node_uuid" "$exit_inbound" || error "Failed to activate the exit profile"
     echo -e "${GREEN}${CHECK}${NC} XHTTP bridge prepared"
 
     echo
-    print_node_command configure "$NODE_DOMAIN" "$NODE_IP"
+    print_node_command "$NODE_DOMAIN" "$NODE_IP" "$BRIDGE_IP"
     echo
     read_input confirm "Is the node configuration applied? (y/n): " "$YELLOW"
     [[ "$confirm" = y || "$confirm" = Y ]] || error "Node setup is pending. Run this menu option again to continue."
@@ -990,11 +1241,11 @@ add_node() {
     input_node_domain
     input_node_ip
     echo -e "${CYAN}Bridge IP: ${WHITE}${BRIDGE_IP}${NC}"
-    echo
     if [ ! -f "$DIR_BRIDGE/haproxy.ready" ]; then
         install_bridge
         return
     fi
+    echo
     setup_exit 'Adding node'
     echo
     echo -e "${PURPLE}=============${NC}"
@@ -1007,15 +1258,33 @@ restore_exit() {
     local dir="$1"
     local block_title="${2:-}"
     local route domain ip confirm node_uuid profile_uuid inbounds bridge_inbound exit_inbound squad
+    if [ -f "$dir/removal-pending" ]; then
+        if [ -n "$block_title" ]; then
+            echo -e "${CYAN}${INFO}${NC} ${block_title}..."
+            echo -e "${GRAY}  ${ARROW}${NC} Continuing removal of the restored node"
+        fi
+        return 0
+    fi
     route=$(cat "$dir/route.json") || return 1
     domain=$(jq -er '.domain' <<< "$route") && ip=$(jq -er '.ip' <<< "$route") || return 1
+    exit_inbound=$(read_state "$dir/exit-inbound") && bridge_inbound=$(read_state "$dir/bridge-inbound") || return 1
+    local host_uuid
+    host_uuid=$(jq -er '.uuid' "$dir/host.json") || return 1
+    verify_saved_host "$dir" && verify_exit_profile "$dir" ||
+        error "The exit node or profile has changed since setup"
+    check_inbound_hosts "$exit_inbound" && check_inbound_hosts "$bridge_inbound" "$host_uuid" ||
+        error "Another host is using one of this node's XHTTP inbounds"
     if [ ! -f "$dir/local-restored" ]; then
-        print_node_command restore "$domain" "$ip"
+        print_node_command "$domain" "$ip"
         echo
         read_input confirm "Is the previous node configuration restored? (y/n): " "$YELLOW"
         echo
         [[ "$confirm" = y || "$confirm" = Y ]] && touch "$dir/local-restored" || return 1
     fi
+    verify_saved_host "$dir" && verify_exit_profile "$dir" ||
+        error "The exit node or profile has changed since setup"
+    check_inbound_hosts "$exit_inbound" && check_inbound_hosts "$bridge_inbound" "$host_uuid" ||
+        error "Another host is using one of this node's XHTTP inbounds"
     node_uuid=$(jq -er '.uuid' "$dir/node.json") &&
         profile_uuid=$(jq -er '.profile' "$dir/node.json") &&
         inbounds=$(jq -ce '.inbounds' "$dir/node.json") &&
@@ -1028,14 +1297,12 @@ restore_exit() {
         echo -e "${GREEN}${CHECK}${NC} Host restored"
     fi
 
-    bridge_inbound=$(read_state "$dir/bridge-inbound")
     if [ -n "$bridge_inbound" ]; then
         for squad in $(jq -r '.[]' "$dir/squads.json"); do
             update_squad "$squad" "$bridge_inbound" remove || return 1
         done
     fi
-    if [ -s "$dir/exit-profile" ]; then
-        exit_inbound=$(read_state "$dir/exit-inbound")
+    if [ -s "$dir/exit-profile" ] || [ -s "$dir/exit-profile.request" ]; then
         local backend_squad
         backend_squad=$(read_state "$DIR_BRIDGE/backend-squad")
         if [ -n "$exit_inbound" ] && [ -n "$backend_squad" ]; then
@@ -1043,9 +1310,15 @@ restore_exit() {
         fi
         delete_object /api/config-profiles "$dir/exit-profile" || return 1
     fi
-    rm -f -- "$dir/active" "$dir/route.json" "$dir/node.json" "$dir/host.json" \
-        "$dir/squads.json" "$dir/bridge-inbound" "$dir/exit-inbound" "$dir/local-restored" &&
-        rmdir "$dir"
+    touch "$dir/removal-pending"
+}
+
+clear_exit_state() {
+    local dir="$1"
+    rm -f -- "$dir"/{active,node.json,host.json,squads.json,bridge-inbound,exit-inbound,local-restored,exit-profile,exit-profile.request} &&
+        rm -f -- "$dir"/{node.json,host.json,squads.json,bridge-inbound,exit-inbound,exit-profile,exit-profile.request,route.json}.tmp &&
+        rm -f -- "$dir/route.json" "$dir/removal-pending" &&
+        rmdir -- "$dir"
 }
 
 remove_node() {
@@ -1076,6 +1349,9 @@ remove_node() {
         block_title="Restoring node in panel"
     fi
     restore_exit "$dir" "$block_title" || error "Node restoration did not complete"
+    local removed_inbound
+    removed_inbound=$(read_state "$dir/bridge-inbound") && check_inbound_hosts "$removed_inbound" ||
+        error "Another host is using the bridge inbound being removed"
     routes=$(list_routes) || error "Failed to read the remaining routes"
     if [ "$routes" = '[]' ]; then
         echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
@@ -1094,6 +1370,7 @@ remove_node() {
     reload_bridge_nginx || error "Failed to reload Nginx"
     rm -f -- "$DIR_BRIDGE/errors.log" "$DIR_BRIDGE/exit-check.log" ||
         error "Failed to remove the bridge error log"
+    clear_exit_state "$dir" || error "Failed to remove the restored node state"
     echo -e "${GREEN}${CHECK}${NC} Bridge configuration updated"
 
     echo
@@ -1139,6 +1416,15 @@ restore_bridge_firewall() {
 }
 
 remove_bridge_services() {
+    local profile hosts file
+    profile=$(read_panel_object_id /api/config-profiles "$DIR_BRIDGE/bridge-profile") ||
+        error "Failed to read the bridge profile"
+    if [ -n "$profile" ]; then
+        hosts=$(api_read /api/hosts) &&
+            jq -e --arg profile "$profile" '
+                type == "array" and all(.[]; .inbound.configProfileUuid != $profile)
+            ' <<< "$hosts" > /dev/null || error "Another host is using the bridge profile"
+    fi
     delete_object /api/nodes "$DIR_BRIDGE/bridge-node" &&
         delete_object /api/config-profiles "$DIR_BRIDGE/bridge-profile" &&
         delete_object /api/users "$DIR_BRIDGE/backend-user" &&
@@ -1147,16 +1433,17 @@ remove_bridge_services() {
 
     echo -e "${CYAN}${INFO}${NC} Stopping HAProxy..."
     echo -e "${GRAY}  ${ARROW}${NC} Stopping service"
-    if [ -f "$DIR_BRIDGE/haproxy.before" ]; then
-        if ! cmp -s "$HAPROXY_CONF" "$DIR_BRIDGE/haproxy.next" &&
-            ! cmp -s "$HAPROXY_CONF" "$DIR_BRIDGE/haproxy.before"; then
+    if [ -f "$DIR_BRIDGE/haproxy.before" ] && [ ! -f "$DIR_BRIDGE/haproxy.restored" ]; then
+        if [ -f "$DIR_BRIDGE/haproxy.owned" ] && ! command -v haproxy >/dev/null 2>&1; then
+            echo -e "${GRAY}  ${ARROW}${NC} HAProxy package already removed"
+        elif ! cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.next" &&
+            ! cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.before"; then
             error "HAProxy configuration changed since setup"
-        fi
-        if [ -f "$DIR_BRIDGE/haproxy.owned" ]; then
-            systemctl disable --now haproxy >&2 && apt-get purge -y haproxy >&2 ||
-                error "Failed to remove HAProxy"
+        elif [ -f "$DIR_BRIDGE/haproxy.owned" ]; then
+            systemctl disable --now haproxy >&2 || error "Failed to stop and disable HAProxy"
+            apt-get -o DPkg::Lock::Timeout=120 purge -y haproxy >&2 || error "Failed to purge HAProxy"
         else
-            cp -- "$DIR_BRIDGE/haproxy.before" "$HAPROXY_CONF" || error "Failed to restore HAProxy configuration"
+            cp -- "$DIR_BRIDGE/haproxy.before" /etc/haproxy/haproxy.cfg || error "Failed to restore HAProxy configuration"
             if [ -f "$DIR_BRIDGE/haproxy.active" ]; then
                 reload_haproxy || error "Failed to reload HAProxy"
             else
@@ -1166,24 +1453,30 @@ remove_bridge_services() {
                 systemctl disable haproxy >&2 || error "Failed to restore HAProxy startup state"
             fi
         fi
+        touch "$DIR_BRIDGE/haproxy.restored" || error "Failed to save the restored HAProxy state"
     fi
     echo -e "${GREEN}${CHECK}${NC} HAProxy configuration restored"
     echo
     echo -e "${CYAN}${INFO}${NC} Cleaning up files..."
     echo -e "${GRAY}  ${ARROW}${NC} Removing bridge files"
     if [ -f "$DIR_BRIDGE/containers.owned" ]; then
-        if [ -f "$APP_DIR/docker-compose.yml" ]; then
-            (cd "$APP_DIR" && docker compose down) >&2 || error "Failed to remove bridge containers"
+        if [ -f /opt/remnanode/docker-compose.yml ]; then
+            (cd /opt/remnanode && docker compose down) >&2 || error "Failed to remove bridge containers"
         fi
-        rm -f -- "$APP_DIR/docker-compose.yml" "$APP_DIR/nginx.conf" "$APP_DIR/.env-node" ||
+        rm -f -- /opt/remnanode/docker-compose.yml /opt/remnanode/nginx.conf /opt/remnanode/.env-node ||
             error "Failed to remove bridge files"
     fi
     if [ -f "$DIR_BRIDGE/renewal.owned" ]; then
-        rm -f -- "$RENEW_HOOK" || error "Failed to remove the renewal hook"
+        rm -f -- /etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge ||
+            error "Failed to remove the renewal hook"
     fi
     restore_bridge_firewall
+    for file in "$DIR_BRIDGE"/nodes/*/removal-pending; do
+        [ -f "$file" ] || continue
+        clear_exit_state "${file%/*}" || error "Failed to remove the restored node state"
+    done
     rm -f -- "$CREDS_FILE" "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
-        "$DIR_BRIDGE"/haproxy.{before,base,next,owned,active,enabled,ready} "$DIR_BRIDGE/nginx.next" \
+        "$DIR_BRIDGE"/haproxy.{before,base,next,owned,active,enabled,ready,restored} "$DIR_BRIDGE/nginx.next" \
         "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/exit-check.log" "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove bridge state"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
