@@ -93,6 +93,7 @@ show_main_menu() {
     echo
     echo -e "${GREEN}1.${NC} Configure XHTTP"
     echo -e "${RED}2.${NC} Restore previous configuration"
+    echo -e "${YELLOW}3.${NC} Exit"
     echo
     echo -ne "${CYAN}Enter your choice: ${NC}"
 }
@@ -466,7 +467,13 @@ main() {
             case "$choice" in
                 1) configure_node ;;
                 2) restore_node ;;
-                *) error "Invalid option. Please enter 1-2." ;;
+                3)
+                    echo
+                    echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                    echo
+                    exit 0
+                    ;;
+                *) error "Invalid option. Please enter 1-3." ;;
             esac
             ;;
         *) error "Invalid operation" ;;
