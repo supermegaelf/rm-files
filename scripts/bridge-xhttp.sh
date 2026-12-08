@@ -529,6 +529,10 @@ generate_xray_config() {
         {log:{loglevel:"warning"},outbounds:[{tag:"BLOCK",protocol:"blackhole"}],
          routing:{domainStrategy:"IPIfNonMatch",rules:[{type:"field",ip:private_ips,outboundTag:"BLOCK"}]}}
         | if $role == "exit" then
+            .dns = {
+                servers:["https+local://8.8.8.8/dns-query","https+local://1.1.1.1/dns-query"],
+                queryStrategy:"UseIPv4"
+            } |
             .inbounds = [inbound($exit_tag;10000;{
                 network:"xhttp",security:"none",xhttpSettings:{path:"/api/v1/stream/",mode:"auto"}
             })] |
@@ -846,7 +850,7 @@ ensure_exit_profile() {
     if [ ! -s "$dir/exit-profile" ] && [ -s "$dir/exit-profile.request" ]; then
         request=$(cat "$dir/exit-profile.request") || return 1
         name=$(jq -er '.name' <<< "$request") || return 1
-        if jq -e '.config.inbounds[0].tag == "EXIT_IN"' <<< "$request" > /dev/null; then
+        if jq -e '.config.inbounds[0].tag == "EXIT_IN" or .config.dns == null' <<< "$request" > /dev/null; then
             objects=$(find_panel_objects /api/config-profiles "$request") || return 1
             if [ "$objects" = '[]' ]; then
                 rm -f -- "$dir/exit-profile.request" || return 1
