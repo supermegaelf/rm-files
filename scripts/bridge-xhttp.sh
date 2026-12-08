@@ -540,6 +540,7 @@ generate_xray_config() {
                 streamSettings:{sockopt:{domainStrategy:"UseIPv4"}}}] |
             .routing.rules += [
                 {type:"field",protocol:["bittorrent"],outboundTag:"BLOCK"},
+                {type:"field",domain:["geosite:category-ads-all"],outboundTag:"BLOCK"},
                 route($exit_tag;"DIRECT")
             ]
           else
@@ -850,12 +851,11 @@ ensure_exit_profile() {
         name="$fallback_name"
     fi
 
+    config=$(generate_xray_config exit '[]' '' "$exit_tag") || return 1
     if [ ! -s "$dir/exit-profile" ] && [ -s "$dir/exit-profile.request" ]; then
         request=$(cat "$dir/exit-profile.request") || return 1
         name=$(jq -er '.name' <<< "$request") || return 1
-        if jq -e '
-            .config.inbounds[0].tag == "EXIT_IN" or .config.dns == null or .config.inbounds[0].sniffing == null
-        ' <<< "$request" > /dev/null; then
+        if jq -e --argjson config "$config" '.config != $config' <<< "$request" > /dev/null; then
             objects=$(find_panel_objects /api/config-profiles "$request") || return 1
             if [ "$objects" = '[]' ]; then
                 rm -f -- "$dir/exit-profile.request" || return 1
@@ -865,7 +865,6 @@ ensure_exit_profile() {
         fi
     fi
 
-    config=$(generate_xray_config exit '[]' '' "$exit_tag") || return 1
     body=$(jq -cn --arg name "$name" --argjson config "$config" '{name:$name,config:$config}') || return 1
     create_object "$dir/exit-profile" /api/config-profiles "$body" "$fallback_name" || return 1
     id=$(read_state "$dir/exit-profile") || return 1
