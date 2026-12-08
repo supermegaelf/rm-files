@@ -1550,6 +1550,7 @@ main() {
             4)
                 echo
                 echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
                 exit 0
                 ;;
             *)
@@ -1574,6 +1575,7 @@ main() {
             2)
                 echo
                 echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
                 exit 0
                 ;;
             *)
