@@ -865,8 +865,8 @@ ensure_exit_profile() {
         local domain config body node_uuid exit_tag request=""
         domain=$(format_domain_suffix "$NODE_DOMAIN") &&
             node_uuid=$(jq -er '.uuid' "$dir/node.json") || return 1
-        local name="ExitConfig_$domain"
-        local fallback_name="ExitConfig_${domain:0:10}_${node_uuid:0:8}"
+        local name="Exit_$domain"
+        local fallback_name="Exit_${domain:0:10}_${node_uuid:0:8}"
         if [ "${#name}" -gt 30 ]; then
             name="$fallback_name"
         fi
@@ -997,7 +997,12 @@ update_bridge_profile() {
         body=$(jq -cn --arg uuid "$profile" --argjson config "$config" '{uuid:$uuid,config:$config}') || return 1
         api_write PATCH /api/config-profiles "$body"
     else
-        body=$(jq -cn --argjson config "$config" '{name:"BridgeConfig",config:$config}') || return 1
+        local name="Bridge"
+        # Resume profile creation started with the previous name.
+        if jq -e '.name == "BridgeConfig"' "$DIR_BRIDGE/bridge-profile.request" > /dev/null 2>&1; then
+            name="BridgeConfig"
+        fi
+        body=$(jq -cn --arg name "$name" --argjson config "$config" '{name:$name,config:$config}') || return 1
         create_object "$DIR_BRIDGE/bridge-profile" /api/config-profiles "$body" || return 1
         api_read "/api/config-profiles/$(read_state "$DIR_BRIDGE/bridge-profile")"
     fi
