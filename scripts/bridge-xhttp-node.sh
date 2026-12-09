@@ -187,6 +187,22 @@ remove_saved_state() {
         rmdir -- "$dir"
 }
 
+remove_restored_state() {
+    local cleanup_dir
+    cleanup_dir=$(mktemp -d "$STATE_DIR.restored.XXXXXX") || return 1
+
+    # Clear the active backup path in one rename before deleting any files.
+    if ! mv -T -- "$STATE_DIR" "$cleanup_dir/state"; then
+        rmdir -- "$cleanup_dir"
+        return 1
+    fi
+
+    if ! remove_saved_state "$cleanup_dir/state" || ! rmdir -- "$cleanup_dir"; then
+        printf 'Restored state cleanup remains in %s\n' "$cleanup_dir" >&2
+        return 1
+    fi
+}
+
 save_node_backup() {
     local domain="$1"
     local bridge_ip="$2"
@@ -349,33 +365,39 @@ restore_node() {
     echo -e "${PURPLE}===========================${NC}"
     echo
 
-    # Older versions could leave an incomplete backup before changing the node.
-    if [ ! -e "$STATE_DIR" ] || {
-        [ -d "$STATE_DIR" ] && [ ! -e "$STATE_DIR/nginx.after" ] &&
+    if [ -L "$STATE_DIR" ] || { [ -e "$STATE_DIR" ] && [ ! -d "$STATE_DIR" ]; }; then
+        error "Invalid node backup directory. Review $STATE_DIR"
+    fi
+
+    # Older versions could leave an incomplete backup during setup or cleanup.
+    if [ ! -s "$STATE_DIR/nginx.before" ] || [ ! -s "$STATE_DIR/bridge-ip" ] ||
+        ! grep -Fxqs "$https_rule" "$STATE_DIR/ufw.before" || {
+            [ ! -e "$STATE_DIR/nginx.after" ] &&
             [ ! -e "$STATE_DIR/configured" ] && [ ! -e "$STATE_DIR/nginx-write-pending" ]
-    }; then
+        }; then
         echo -e "${CYAN}${INFO}${NC} Checking node configuration..."
         echo -e "${GRAY}  ${ARROW}${NC} Checking Nginx configuration and firewall rules"
         rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
-        if grep -Fq 'listen unix:/dev/shm/nginx.sock ssl proxy_protocol;' "$NGINX_CONF" &&
-            ! grep -Fq 'location ^~ /api/v1/stream/ ' "$NGINX_CONF" &&
-            grep -Fxq "$https_rule" <<< "$rules" &&
-            ! grep -Fq "comment 'Bridge XHTTP'" <<< "$rules"; then
-            nginx_is_running || error "The remnawave-nginx service must be running"
-            if [ -d "$STATE_DIR" ]; then
-                echo -e "${GRAY}  ${ARROW}${NC} Removing the incomplete backup"
-                remove_saved_state "$STATE_DIR" || error "Failed to remove the incomplete backup"
-            fi
-            rm -f -- "$APP_DIR/bridge-xhttp-errors.log" || error "Failed to remove the node error log"
-            echo -e "${GREEN}${CHECK}${NC} Node configuration is already restored"
-            echo
-            return 0
+        if ! grep -Fq 'listen unix:/dev/shm/nginx.sock ssl proxy_protocol;' "$NGINX_CONF" ||
+            grep -Eq '^[[:space:]]*location[[:space:]].*(/api/v1/stream/|/xhttp-lab/)' "$NGINX_CONF" ||
+            ! grep -Fxq "$https_rule" <<< "$rules" ||
+            grep -Fq "comment 'Bridge XHTTP'" <<< "$rules"; then
+            error "Node backup not found. Cannot verify the previous configuration"
         fi
-        error "Node backup not found. Cannot verify the previous configuration."
+        if [ -e "$STATE_DIR/nginx.before" ] && ! cmp -s "$NGINX_CONF" "$STATE_DIR/nginx.before"; then
+            error "Nginx differs from the saved configuration. Review the backup in $STATE_DIR"
+        fi
+        nginx_is_running || error "The remnawave-nginx service must be running"
+        wait_for_nginx_port closed || error "Failed to verify that Nginx stopped listening on port 443"
+        if [ -d "$STATE_DIR" ]; then
+            echo -e "${GRAY}  ${ARROW}${NC} Removing the incomplete backup"
+            remove_restored_state || error "Failed to remove the incomplete backup"
+        fi
+        rm -f -- "$APP_DIR/bridge-xhttp-errors.log" || error "Failed to remove the node error log"
+        echo -e "${GREEN}${CHECK}${NC} Node configuration is already restored"
+        echo
+        return 0
     fi
-    [ -s "$STATE_DIR/nginx.before" ] && [ -s "$STATE_DIR/bridge-ip" ] &&
-        grep -Fxq "$https_rule" "$STATE_DIR/ufw.before" ||
-        error "Node backup not found"
     [ -f "$NGINX_CONF" ] || error "Nginx configuration file is missing"
     bridge_ip=$(cat "$STATE_DIR/bridge-ip")
     bridge_rule="ufw allow from $bridge_ip to any port 443 proto tcp comment 'Bridge XHTTP'"
@@ -439,7 +461,7 @@ restore_node() {
         ufw allow 443/tcp comment 'HTTPS' >&2 ||
             error "Failed to reopen port 443"
     fi
-    remove_saved_state "$STATE_DIR" || error "Failed to remove saved setup state"
+    remove_restored_state || error "Failed to remove saved setup state"
     rm -f -- "$APP_DIR/bridge-xhttp-errors.log" || error "Failed to remove the node error log"
     echo -e "${GREEN}${CHECK}${NC} Node configuration restored"
 
