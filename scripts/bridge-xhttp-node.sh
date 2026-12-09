@@ -413,7 +413,6 @@ restore_node() {
     if [ "$interrupted_write" = true ]; then
         echo -e "${YELLOW}${WARNING}${NC} The current Nginx file will be saved separately before restoring the backup."
     fi
-    echo
     echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
     read -r confirm || confirm=""
     confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
