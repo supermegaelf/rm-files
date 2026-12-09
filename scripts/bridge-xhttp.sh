@@ -282,6 +282,7 @@ input_bridge_settings() {
 #======================
 
 NODE_VERSION="3.2.2"
+BRIDGE_ROUTE_BASE_PORT=10000
 
 state_file() {
     local file="$1"
@@ -839,39 +840,58 @@ snapshot_exit() {
         error "Failed to save node state"
 }
 
+allocate_exit_tag() {
+    local dir="$1"
+    local port inbounds
+    port=$(jq -er --argjson base "$BRIDGE_ROUTE_BASE_PORT" '
+        .port | select(type == "number" and floor == . and . >= $base and . < $base + 100)
+    ' "$dir/route.json") && inbounds=$(api_read /api/config-profiles/inbounds) || return 1
+
+    jq -er --argjson number "$((port - BRIDGE_ROUTE_BASE_PORT + 1))" '
+        .inbounds | select(type == "array") | map(.tag) as $used |
+        first(range($number; $number + ($used | length) + 1) |
+            (if . == 1 then "EXIT_IN" else "EXIT_IN_\(.)" end) as $tag |
+            select($used | index($tag) == null) | $tag)
+    ' <<< "$inbounds"
+}
+
 ensure_exit_profile() {
     local dir="$1"
-    local domain="${NODE_DOMAIN//./-}"
-    local config body id node_uuid exit_tag request objects
-    node_uuid=$(jq -er '.uuid' "$dir/node.json") || return 1
-    exit_tag="EXIT_IN_${node_uuid//-/}"
-    local name="ExitConfig-$domain"
-    local fallback_name="ExitConfig-${domain:0:10}-${node_uuid:0:8}"
-    if [ "${#name}" -gt 30 ]; then
-        name="$fallback_name"
-    fi
+    local file="$dir/exit-profile"
+    local id profile
 
-    config=$(generate_xray_config exit '[]' '' "$exit_tag") || return 1
-    if [ ! -s "$dir/exit-profile" ] && [ -s "$dir/exit-profile.request" ]; then
-        request=$(cat "$dir/exit-profile.request") || return 1
-        name=$(jq -er '.name' <<< "$request") || return 1
-        if jq -e --argjson config "$config" '.config != $config' <<< "$request" > /dev/null; then
-            objects=$(find_panel_objects /api/config-profiles "$request") || return 1
-            if [ "$objects" = '[]' ]; then
-                rm -f -- "$dir/exit-profile.request" || return 1
-            else
-                create_object "$dir/exit-profile" /api/config-profiles "$request" || return 1
-            fi
+    id=$(read_panel_object_id /api/config-profiles "$file") || return 1
+    if [ -z "$id" ]; then
+        local domain="${NODE_DOMAIN//./-}"
+        local config body node_uuid exit_tag request=""
+        node_uuid=$(jq -er '.uuid' "$dir/node.json") || return 1
+        local name="ExitConfig-$domain"
+        local fallback_name="ExitConfig-${domain:0:10}-${node_uuid:0:8}"
+        if [ "${#name}" -gt 30 ]; then
+            name="$fallback_name"
         fi
+
+        if [ -s "$file.request" ]; then
+            request=$(cat "$file.request") && name=$(jq -er '.name' <<< "$request") || return 1
+        fi
+        exit_tag=$(allocate_exit_tag "$dir") &&
+            config=$(generate_xray_config exit '[]' '' "$exit_tag") &&
+            body=$(jq -cn --arg name "$name" --argjson config "$config" '{name:$name,config:$config}') ||
+            return 1
+        if [ -n "$request" ] && [ "$request" != "$body" ]; then
+            rm -f -- "$file.request" || return 1
+        fi
+        create_object "$file" /api/config-profiles "$body" "$fallback_name" &&
+            id=$(read_state "$file") || return 1
     fi
 
-    body=$(jq -cn --arg name "$name" --argjson config "$config" '{name:$name,config:$config}') || return 1
-    create_object "$dir/exit-profile" /api/config-profiles "$body" "$fallback_name" || return 1
-    id=$(read_state "$dir/exit-profile") || return 1
-    api_read "/api/config-profiles/$id" | jq -er --arg tag "$exit_tag" '
-        [.inbounds[] | select(.tag == $tag or .tag == "EXIT_IN")] |
-        select(length == 1) | .[0].uuid | select(type == "string" and length > 0)
-    '
+    rm -f -- "$file.request" && profile=$(api_read "/api/config-profiles/$id") || return 1
+    jq -er '
+        .inbounds | select(type == "array" and length == 1) | .[0] |
+        select(.type == "vless" and .network == "xhttp" and .port == 10000) |
+        select(.tag | test("^EXIT_IN(_[0-9]+|_[0-9a-fA-F]{32})?$")) |
+        .uuid | select(type == "string" and length > 0)
+    ' <<< "$profile"
 }
 
 ensure_backend_user() {
@@ -894,21 +914,20 @@ ensure_backend_user() {
 save_bridge_route() {
     local dir="$1"
     [ ! -s "$dir/route.json" ] || return 0
-    local base_port=10000
     local routes index route listeners suffix=""
     routes=$(list_routes all) || return 1
     listeners=$(ss -H -ltn) || return 1
     index=0
-    while jq -e --argjson port "$((base_port + index))" --arg suffix "$suffix" '
+    while jq -e --argjson port "$((BRIDGE_ROUTE_BASE_PORT + index))" --arg suffix "$suffix" '
         any(.[]; .port == $port or .inbound == ("BRIDGE_IN" + $suffix) or .outbound == ("TO_EXIT" + $suffix))
     ' <<< "$routes" > /dev/null ||
-        awk -v port="$((base_port + index))" '$4 ~ (":" port "$") { found=1 } END { exit !found }' <<< "$listeners"; do
+        awk -v port="$((BRIDGE_ROUTE_BASE_PORT + index))" '$4 ~ (":" port "$") { found=1 } END { exit !found }' <<< "$listeners"; do
         index=$((index + 1))
         [ "$index" -lt 100 ] || return 1
         suffix="_$((index + 1))"
     done
     route=$(jq -cn --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" \
-        --arg suffix "$suffix" --argjson port "$((base_port + index))" '
+        --arg suffix "$suffix" --argjson port "$((BRIDGE_ROUTE_BASE_PORT + index))" '
         {domain:$domain,ip:$ip,port:$port,
          inbound:("BRIDGE_IN" + $suffix),
          outbound:("TO_EXIT" + $suffix),
