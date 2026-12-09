@@ -895,24 +895,24 @@ save_bridge_route() {
     local dir="$1"
     [ ! -s "$dir/route.json" ] || return 0
     local base_port=10000
-    local routes index route listeners
+    local routes index route listeners suffix=""
     routes=$(list_routes all) || return 1
     listeners=$(ss -H -ltn) || return 1
     index=0
-    while jq -e --argjson port "$((base_port + index))" --argjson i "$index" '
-        (if $i == 0 then "BRIDGE_IN" else "BRIDGE_IN_\($i)" end) as $tag |
-        any(.[]; .port == $port or .inbound == $tag)
+    while jq -e --argjson port "$((base_port + index))" --arg suffix "$suffix" '
+        any(.[]; .port == $port or .inbound == ("BRIDGE_IN" + $suffix) or .outbound == ("TO_EXIT" + $suffix))
     ' <<< "$routes" > /dev/null ||
         awk -v port="$((base_port + index))" '$4 ~ (":" port "$") { found=1 } END { exit !found }' <<< "$listeners"; do
         index=$((index + 1))
         [ "$index" -lt 100 ] || return 1
+        suffix="_$((index + 1))"
     done
     route=$(jq -cn --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" \
-        --argjson i "$index" --argjson port "$((base_port + index))" '
+        --arg suffix "$suffix" --argjson port "$((base_port + index))" '
         {domain:$domain,ip:$ip,port:$port,
-         inbound:(if $i == 0 then "BRIDGE_IN" else "BRIDGE_IN_" + ($i|tostring) end),
-         outbound:(if $i == 0 then "TO_EXIT" else "TO_EXIT_" + ($i|tostring) end),
-         path:(if $i == 0 then "/api/v1/gateway/" else "/api/v1/gateway/" + $domain + "/" end)}
+         inbound:("BRIDGE_IN" + $suffix),
+         outbound:("TO_EXIT" + $suffix),
+         path:(if $suffix == "" then "/api/v1/gateway/" else "/api/v1/gateway/" + $domain + "/" end)}
     ') && state_file "$dir/route.json" "$route"
 }
 
