@@ -59,6 +59,7 @@ error() {
         message="$message. See $DIR_BRIDGE/errors.log"
     fi
     echo -e "${RED}${CROSS}${NC} $message"
+    echo
     exit 1
 }
 
@@ -1203,7 +1204,7 @@ print_node_command() {
     if [ -n "$bridge_ip" ]; then
         arguments=" configure $domain $bridge_ip"
     fi
-    echo -e "${YELLOW}${WARNING} Action required${NC}"
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
     echo -e "${CYAN}On $ip node ($domain), run:${NC}"
     echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/${BRIDGE_XHTTP_REF:-main}/scripts/bridge-xhttp-node.sh)${arguments}${NC}"
 }
@@ -1806,7 +1807,7 @@ main() {
             3)
                 load_credentials
                 echo
-                echo -e "${YELLOW}${WARNING}${NC} This will restore all node hosts in the panel and remove the XHTTP bridge."
+                echo -e "${YELLOW}${WARNING}${NC} This will restore all node hosts in the panel and remove the XHTTP bridge"
                 read_input confirm "Are you sure? (y/n): " "$YELLOW"
                 if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
                     echo -e "${YELLOW}${WARNING}${NC} Cancelled"
@@ -1823,6 +1824,7 @@ main() {
             *)
                 echo
                 echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-4."
+                echo
                 exit 1
                 ;;
         esac
@@ -1848,6 +1850,7 @@ main() {
             *)
                 echo
                 echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-2."
+                echo
                 exit 1
                 ;;
         esac

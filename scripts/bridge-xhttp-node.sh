@@ -55,6 +55,7 @@ error() {
         message="$message. See $APP_DIR/bridge-xhttp-errors.log"
     fi
     echo -e "${RED}${CROSS}${NC} $message"
+    echo
     exit 1
 }
 
@@ -409,9 +410,9 @@ restore_node() {
         interrupted_write=true
     fi
 
-    echo -e "${YELLOW}${WARNING}${NC} Restoring the previous Nginx configuration and direct HTTPS access."
+    echo -e "${YELLOW}${WARNING}${NC} Restoring the previous Nginx configuration and direct HTTPS access"
     if [ "$interrupted_write" = true ]; then
-        echo -e "${YELLOW}${WARNING}${NC} The current Nginx file will be saved separately before restoring the backup."
+        echo -e "${YELLOW}${WARNING}${NC} The current Nginx file will be saved separately before restoring the backup"
     fi
     echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
     read -r confirm || confirm=""
