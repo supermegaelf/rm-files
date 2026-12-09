@@ -896,8 +896,14 @@ ensure_exit_profile() {
 
 ensure_backend_user() {
     local inbound_uuid="$1"
+    local squad_name="Bridge"
     local body squad
-    body=$(jq -cn --arg inbound "$inbound_uuid" '{name:"BridgeBackend",inbounds:[$inbound]}') || return 1
+
+    # Resume squad creation started with the previous name.
+    if jq -e '.name == "BridgeBackend"' "$DIR_BRIDGE/backend-squad.request" > /dev/null 2>&1; then
+        squad_name="BridgeBackend"
+    fi
+    body=$(jq -cn --arg name "$squad_name" --arg inbound "$inbound_uuid" '{name:$name,inbounds:[$inbound]}') || return 1
     create_object "$DIR_BRIDGE/backend-squad" /api/internal-squads "$body" || return 1
     squad=$(read_state "$DIR_BRIDGE/backend-squad")
     update_squad "$squad" "$inbound_uuid" add || return 1
