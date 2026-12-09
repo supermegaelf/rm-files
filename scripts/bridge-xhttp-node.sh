@@ -84,6 +84,8 @@ nginx_is_running() {
 #=====================
 
 show_main_menu() {
+    local operation="$1"
+
     echo
     echo -e "${PURPLE}=====================${NC}"
     echo -e "${WHITE}REMNAWAVE XHTTP NODE${NC}"
@@ -91,9 +93,12 @@ show_main_menu() {
     echo
     echo -e "${CYAN}Please select an option:${NC}"
     echo
-    echo -e "${GREEN}1.${NC} Configure XHTTP"
-    echo -e "${RED}2.${NC} Restore previous configuration"
-    echo -e "${YELLOW}3.${NC} Exit"
+    if [ "$operation" = restore ]; then
+        echo -e "${RED}1.${NC} Restore previous configuration"
+    else
+        echo -e "${GREEN}1.${NC} Configure XHTTP"
+    fi
+    echo -e "${YELLOW}2.${NC} Exit"
     echo
     echo -ne "${CYAN}Enter your choice: ${NC}"
 }
@@ -461,19 +466,27 @@ main() {
             restore_node
             ;;
         "")
-            local choice
-            show_main_menu
+            local choice operation=configure
+            if [ -e "$STATE_DIR" ]; then
+                operation=restore
+            fi
+            show_main_menu "$operation"
             read -r choice || error "Failed to read input"
             case "$choice" in
-                1) configure_node ;;
-                2) restore_node ;;
-                3)
+                1)
+                    if [ "$operation" = restore ]; then
+                        restore_node
+                    else
+                        configure_node
+                    fi
+                    ;;
+                2)
                     echo
                     echo -e "${YELLOW}${WARNING}${NC} Exiting..."
                     echo
                     exit 0
                     ;;
-                *) error "Invalid option. Please enter 1-3." ;;
+                *) error "Invalid option. Please enter 1-2." ;;
             esac
             ;;
         *) error "Invalid operation" ;;
