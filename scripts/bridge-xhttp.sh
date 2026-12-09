@@ -1466,7 +1466,7 @@ restore_exit() {
     verify_exit_restoration "$dir" || return 1
     touch "$dir/removing" || error "Failed to save the node removal state"
     if [ ! -f "$dir/direct-restored" ]; then
-        if [ -f "$dir/active" ]; then
+        if [ -z "$block_title" ] && [ -f "$dir/active" ]; then
             echo -e "${YELLOW}${WARNING}${NC} Access through the bridge for $domain will pause until direct access is restored."
             echo
         fi
