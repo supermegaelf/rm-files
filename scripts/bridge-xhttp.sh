@@ -858,38 +858,39 @@ allocate_inbound_tag() {
 ensure_exit_profile() {
     local dir="$1"
     local file="$dir/exit-profile"
-    local id profile
+    local id profile saved_inbound
 
     id=$(read_panel_object_id /api/config-profiles "$file") || return 1
     if [ -z "$id" ]; then
-        local domain config body node_uuid exit_tag request=""
-        domain=$(format_domain_suffix "$NODE_DOMAIN") &&
-            node_uuid=$(jq -er '.uuid' "$dir/node.json") || return 1
-        local name="Exit_$domain"
-        local fallback_name="Exit_${domain:0:10}_${node_uuid:0:8}"
-        if [ "${#name}" -gt 30 ]; then
-            name="$fallback_name"
-        fi
+        local node_uuid node name config body request=""
+        node_uuid=$(jq -er '.uuid' "$dir/node.json") &&
+            node=$(api_read "/api/nodes/$node_uuid") || return 1
+        name=$(jq -er '.name | strings | select(test("^[A-Za-z0-9_ -]{2,30}$"))' <<< "$node") || {
+            printf 'The node name must be 2 to 30 characters using letters, digits, spaces, underscores or hyphens\n' >&2
+            return 1
+        }
 
         if [ -s "$file.request" ]; then
             request=$(cat "$file.request") || return 1
         fi
-        exit_tag=$(allocate_inbound_tag "Exit_In_$domain" "Exit_In_${domain}_${node_uuid:0:8}") &&
-            config=$(generate_xray_config exit '[]' '' "$exit_tag") &&
+        config=$(generate_xray_config exit '[]' '' "$name") &&
             body=$(jq -cn --arg name "$name" --argjson config "$config" '{name:$name,config:$config}') ||
             return 1
         if [ -n "$request" ] && [ "$request" != "$body" ]; then
             rm -f -- "$file.request" || return 1
         fi
-        create_object "$file" /api/config-profiles "$body" "$fallback_name" &&
+        create_object "$file" /api/config-profiles "$body" &&
             id=$(read_state "$file") || return 1
     fi
 
-    rm -f -- "$file.request" && profile=$(api_read "/api/config-profiles/$id") || return 1
-    jq -er '
+    rm -f -- "$file.request" && profile=$(api_read "/api/config-profiles/$id") &&
+        saved_inbound=$(read_state "$dir/exit-inbound") || return 1
+    jq -er --arg saved "$saved_inbound" '
+        .name as $name |
         .inbounds | select(type == "array" and length == 1) | .[0] |
         select(.type == "vless" and .network == "xhttp" and .port == 10000) |
-        select(.tag | test("^(Exit_In_[a-z0-9_-]+|EXIT_IN(_[0-9]+|_[0-9a-fA-F]{32})?)$")) |
+        select(if $saved != "" then .uuid == $saved
+               else .tag == $name or (.tag | test("^(Exit_In_[a-z0-9_-]+|EXIT_IN(_[0-9]+|_[0-9a-fA-F]{32})?)$")) end) |
         .uuid | select(type == "string" and length > 0)
     ' <<< "$profile"
 }
