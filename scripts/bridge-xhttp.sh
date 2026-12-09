@@ -897,7 +897,8 @@ ensure_exit_profile() {
 ensure_backend_user() {
     local inbound_uuid="$1"
     local squad_name="Bridge"
-    local body squad
+    local username="bridge"
+    local body squad user_id user
 
     # Resume squad creation started with the previous name.
     if jq -e '.name == "BridgeBackend"' "$DIR_BRIDGE/backend-squad.request" > /dev/null 2>&1; then
@@ -908,13 +909,23 @@ ensure_backend_user() {
     squad=$(read_state "$DIR_BRIDGE/backend-squad")
     update_squad "$squad" "$inbound_uuid" add || return 1
 
-    body=$(jq -cn --arg squad "$squad" \
-        '{username:"bridge_backend",expireAt:"2099-12-31T23:59:59Z",status:"ACTIVE",trafficLimitBytes:0,activeInternalSquads:[$squad]}') || return 1
+    # Resume user creation started with the previous username.
+    if jq -e '.username == "bridge_backend"' "$DIR_BRIDGE/backend-user.request" > /dev/null 2>&1; then
+        username="bridge_backend"
+    fi
+    body=$(jq -cn --arg username "$username" --arg squad "$squad" \
+        '{username:$username,expireAt:"2099-12-31T23:59:59Z",status:"ACTIVE",trafficLimitBytes:0,activeInternalSquads:[$squad]}') || return 1
     create_object "$DIR_BRIDGE/backend-user" /api/users "$body" || return 1
-    api_read '/api/users/by-username/bridge_backend' |
-        jq -er --arg id "$(read_state "$DIR_BRIDGE/backend-user")" '
+    user_id=$(read_state "$DIR_BRIDGE/backend-user") && [ -n "$user_id" ] || return 1
+
+    for username in bridge bridge_backend; do
+        if user=$(api_read "/api/users/by-username/$username") && jq -er --arg id "$user_id" '
             select((.id // .uuid | tostring) == $id) | .vlessUuid | select(type == "string" and length > 0)
-        '
+        ' <<< "$user"; then
+            return 0
+        fi
+    done
+    return 1
 }
 
 save_bridge_route() {
