@@ -839,20 +839,16 @@ snapshot_exit() {
         error "Failed to save node state"
 }
 
-format_domain_suffix() {
-    local domain="${1,,}"
-    printf '%s\n' "${domain//./_}"
-}
+read_exit_node_name() {
+    local dir="$1"
+    local node_uuid node
 
-allocate_inbound_tag() {
-    local preferred="$1"
-    local fallback="$2"
-    local inbounds
-    inbounds=$(api_read /api/config-profiles/inbounds) || return 1
-    jq -er --arg preferred "$preferred" --arg fallback "$fallback" '
-        .inbounds | select(type == "array") | map(.tag) as $used |
-        first([$preferred, $fallback][] as $tag | select($used | index($tag) == null) | $tag)
-    ' <<< "$inbounds"
+    node_uuid=$(jq -er '.uuid' "$dir/node.json") &&
+        node=$(api_read "/api/nodes/$node_uuid") || return 1
+    jq -er '.name | strings | select(test("^[A-Za-z0-9_ -]{2,30}$"))' <<< "$node" || {
+        printf 'The node name must be 2 to 30 characters using letters, digits, spaces, underscores or hyphens\n' >&2
+        return 1
+    }
 }
 
 ensure_exit_profile() {
@@ -862,18 +858,16 @@ ensure_exit_profile() {
 
     id=$(read_panel_object_id /api/config-profiles "$file") || return 1
     if [ -z "$id" ]; then
-        local node_uuid node name config body request=""
-        node_uuid=$(jq -er '.uuid' "$dir/node.json") &&
-            node=$(api_read "/api/nodes/$node_uuid") || return 1
-        name=$(jq -er '.name | strings | select(test("^[A-Za-z0-9_ -]{2,30}$"))' <<< "$node") || {
-            printf 'The node name must be 2 to 30 characters using letters, digits, spaces, underscores or hyphens\n' >&2
-            return 1
-        }
+        local name config body request=""
+        name=$(jq -er '.nodeName // ""' "$dir/route.json") || return 1
+        if [ -z "$name" ]; then
+            name=$(read_exit_node_name "$dir") || return 1
+        fi
 
         if [ -s "$file.request" ]; then
             request=$(cat "$file.request") || return 1
         fi
-        config=$(generate_xray_config exit '[]' '' "$name") &&
+        config=$(generate_xray_config exit '[]' '' "Exit_$name") &&
             body=$(jq -cn --arg name "$name" --argjson config "$config" '{name:$name,config:$config}') ||
             return 1
         if [ -n "$request" ] && [ "$request" != "$body" ]; then
@@ -890,7 +884,8 @@ ensure_exit_profile() {
         .inbounds | select(type == "array" and length == 1) | .[0] |
         select(.type == "vless" and .network == "xhttp" and .port == 10000) |
         select(if $saved != "" then .uuid == $saved
-               else .tag == $name or (.tag | test("^(Exit_In_[a-z0-9_-]+|EXIT_IN(_[0-9]+|_[0-9a-fA-F]{32})?)$")) end) |
+               else .tag == ("Exit_" + $name) or .tag == $name or
+                    (.tag | test("^(Exit_In_[a-z0-9_-]+|EXIT_IN(_[0-9]+|_[0-9a-fA-F]{32})?)$")) end) |
         .uuid | select(type == "string" and length > 0)
     ' <<< "$profile"
 }
@@ -933,18 +928,22 @@ save_bridge_route() {
     local dir="$1"
     [ ! -s "$dir/route.json" ] || return 0
     local base_port=10000
-    local routes index route listeners domain node_uuid inbound outbound
+    local routes index route listeners name inbound outbound inbounds
     routes=$(list_routes all) && listeners=$(ss -H -ltn) &&
-        domain=$(format_domain_suffix "$NODE_DOMAIN") &&
-        node_uuid=$(jq -er '.uuid' "$dir/node.json") || return 1
-    inbound=$(allocate_inbound_tag "Bridge_In_$domain" "Bridge_In_${domain}_${node_uuid:0:8}") || return 1
-    outbound="To_Exit_${inbound#Bridge_In_}"
+        name=$(read_exit_node_name "$dir") || return 1
+    inbound="In_$name"
+    outbound="To_$name"
     if jq -e --arg domain "${NODE_DOMAIN,,}" --arg inbound "$inbound" --arg outbound "$outbound" '
         any(.[]; (.domain | ascii_downcase) == $domain or .inbound == $inbound or .outbound == $outbound)
     ' <<< "$routes" > /dev/null; then
         printf 'A bridge route already exists for %s\n' "$NODE_DOMAIN" >&2
         return 1
     fi
+    inbounds=$(api_read /api/config-profiles/inbounds) || return 1
+    jq -e --arg inbound "$inbound" '.inbounds | arrays | all(.[]; .tag != $inbound)' <<< "$inbounds" > /dev/null || {
+        printf 'Could not verify that inbound tag %s is available\n' "$inbound" >&2
+        return 1
+    }
 
     index=0
     while jq -e --argjson port "$((base_port + index))" '
@@ -954,10 +953,10 @@ save_bridge_route() {
         index=$((index + 1))
         [ "$index" -lt 100 ] || return 1
     done
-    route=$(jq -cn --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" \
+    route=$(jq -cn --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" --arg name "$name" \
         --arg inbound "$inbound" --arg outbound "$outbound" \
         --argjson base_port "$base_port" --argjson port "$((base_port + index))" '
-        {domain:$domain,ip:$ip,port:$port,inbound:$inbound,outbound:$outbound,
+        {domain:$domain,ip:$ip,nodeName:$name,port:$port,inbound:$inbound,outbound:$outbound,
          path:(if $port == $base_port then "/api/v1/gateway/" else "/api/v1/gateway/" + $domain + "/" end)}
     ') && state_file "$dir/route.json" "$route"
 }
