@@ -58,8 +58,7 @@ error() {
         { printf '%s\n' "$message"; cat "$COMMAND_LOG"; } > "$DIR_BRIDGE/errors.log"; then
         message="$message. See $DIR_BRIDGE/errors.log"
     fi
-    echo -e "${RED}${CROSS}${NC} $message"
-    echo
+    printf '%b %s\n\n' "${RED}${CROSS}${NC}" "$message"
     exit 1
 }
 
@@ -317,8 +316,38 @@ api_request() {
 }
 
 api_read() {
-    local response
-    response=$(api_request GET "$1") && jq -ce '.response | select(. != null)' <<< "$response"
+    local path="$1"
+    local max_attempts=1
+    local attempt response status
+
+    [ "$path" = /api/hosts ] && max_attempts=3
+    for ((attempt=1; attempt<=max_attempts; attempt++)); do
+        if response=$(api_request GET "$path"); then
+            break
+        else
+            status=$?
+        fi
+        if [ "$attempt" -eq "$max_attempts" ] || [[ "$status" != 6 && "$status" != 28 ]]; then
+            return "$status"
+        fi
+        printf 'Retrying GET %s in 1s (attempt %s of %s)\n' "$path" "$((attempt + 1))" "$max_attempts" >&2
+        sleep 1
+    done
+
+    if [ "$path" = /api/hosts ]; then
+        jq -ce '
+            def nullable_id: . == null or (type == "string" and length > 0);
+            .response | arrays |
+            select(all(.[]; type == "object" and (.uuid | type == "string" and length > 0) and
+                (.inbound | type == "object" and has("configProfileUuid") and has("configProfileInboundUuid") and
+                    (.configProfileUuid | nullable_id) and (.configProfileInboundUuid | nullable_id))))
+        ' <<< "$response" || {
+            printf 'The panel returned an invalid host list\n' >&2
+            return 1
+        }
+    else
+        jq -ce '.response | select(. != null)' <<< "$response"
+    fi
 }
 
 api_write() {
@@ -965,14 +994,12 @@ save_bridge_route() {
 verify_bridge_profile_hosts() {
     local profile="$1"
     local routes="$2"
-    local hosts uuids uuid file dir
+    local hosts uuids uuid file dir host
 
-    hosts=$(api_read /api/hosts) &&
-        uuids=$(jq -er --arg profile "$profile" '
-            select(type == "array") |
-            [.[] | select(.inbound.configProfileUuid == $profile) | .uuid] |
-            select(all(.[]; type == "string" and length > 0)) | join("\n")
-        ' <<< "$hosts") || return 1
+    hosts=$(api_read /api/hosts) || error "Failed to fetch hosts from the panel"
+    uuids=$(jq -er --arg profile "$profile" '
+        [.[] | select(.inbound.configProfileUuid == $profile) | .uuid] | join("\n")
+    ' <<< "$hosts") || return 1
     while IFS= read -r uuid; do
         [ -n "$uuid" ] || continue
         dir=""
@@ -981,9 +1008,12 @@ verify_bridge_profile_hosts() {
             dir="${file%/*}"
             break
         done
-        [ -n "$dir" ] && jq -e --arg domain "${dir##*/}" \
-            'any(.[]; .domain == $domain)' <<< "$routes" > /dev/null &&
-            verify_saved_host "$dir" bridge || return 1
+        if [ -z "$dir" ] || ! jq -e --arg domain "${dir##*/}" \
+            'any(.[]; .domain == $domain)' <<< "$routes" > /dev/null; then
+            host=$(jq -ce --arg uuid "$uuid" 'first(.[] | select(.uuid == $uuid))' <<< "$hosts") || return 1
+            error_bound_host "$host" "bridge profile"
+        fi
+        verify_saved_host "$dir" bridge || return 1
     done <<< "$uuids"
 
     for file in "$DIR_BRIDGE"/nodes/*/route.json; do
@@ -1113,15 +1143,31 @@ verify_saved_host() {
     ' <<< "$current" > /dev/null || error "The saved host has changed or belongs to a CDN"
 }
 
+error_bound_host() {
+    local host="$1"
+    local context="$2"
+    local description
+
+    description=$(jq -er '
+        "Host \((.remark // "Unnamed host") | @json) (\(.uuid)) is using inbound \(.inbound.configProfileInboundUuid // "unknown")"
+    ' <<< "$host") || error "Failed to read the conflicting host"
+    error "$description ($context)"
+}
+
 check_inbound_hosts() {
-    local inbound="$1"
-    local allowed_host="${2:-}"
-    local hosts
+    local hosts="$1"
+    local inbound="$2"
+    local context="$3"
+    local allowed_host="${4:-}"
+    local conflict
+
     [ -n "$inbound" ] || return 0
-    hosts=$(api_read /api/hosts) || return 1
-    jq -e --arg inbound "$inbound" --arg allowed "$allowed_host" '
-        type == "array" and all(.[]; .uuid == $allowed or .inbound.configProfileInboundUuid != $inbound)
-    ' <<< "$hosts" > /dev/null
+    conflict=$(jq -c --arg inbound "$inbound" --arg allowed "$allowed_host" '
+        first(.[] | select(.inbound.configProfileInboundUuid == $inbound and .uuid != $allowed))
+    ' <<< "$hosts") || error "Failed to check hosts for inbound $inbound"
+    if [ -n "$conflict" ]; then
+        error_bound_host "$conflict" "$context"
+    fi
 }
 
 verify_exit_profile() {
@@ -1455,7 +1501,7 @@ add_node() {
 
 verify_exit_restoration() {
     local dir="$1"
-    local exit_inbound bridge_inbound host_uuid
+    local exit_inbound bridge_inbound host_uuid hosts bridge_tag
     [ ! -f "$dir/removal-pending" ] || return 0
     exit_inbound=$(read_state "$dir/exit-inbound") && bridge_inbound=$(read_state "$dir/bridge-inbound") &&
         host_uuid=$(jq -er '.uuid' "$dir/host.json") || return 1
@@ -1463,8 +1509,12 @@ verify_exit_restoration() {
         error "The exit node or profile has changed since setup"
     verify_original_access "$dir" ||
         error "The original Reality profile or user squad access has changed for ${dir##*/}"
-    check_inbound_hosts "$exit_inbound" && check_inbound_hosts "$bridge_inbound" "$host_uuid" ||
-        error "Another host is using one of this node's XHTTP inbounds"
+    if [ -n "$exit_inbound" ] || [ -n "$bridge_inbound" ]; then
+        hosts=$(api_read /api/hosts) || error "Failed to fetch hosts from the panel"
+        bridge_tag=$(jq -r '.inbound // empty' "$dir/route.json") || return 1
+        check_inbound_hosts "$hosts" "$exit_inbound" "exit inbound"
+        check_inbound_hosts "$hosts" "$bridge_inbound" "bridge inbound${bridge_tag:+ $bridge_tag}" "$host_uuid"
+    fi
 }
 
 restore_exit() {
@@ -1589,9 +1639,13 @@ remove_node() {
         block_title="Restoring node in panel"
     fi
     restore_exit "$dir" "$block_title" || error "Node restoration did not complete"
-    local removed_inbound
-    removed_inbound=$(read_state "$dir/bridge-inbound") && check_inbound_hosts "$removed_inbound" ||
-        error "Another host is using the bridge inbound being removed"
+    local removed_inbound hosts bridge_tag
+    removed_inbound=$(read_state "$dir/bridge-inbound") || error "Failed to read the saved bridge inbound"
+    if [ -n "$removed_inbound" ]; then
+        hosts=$(api_read /api/hosts) || error "Failed to fetch hosts from the panel"
+        bridge_tag=$(jq -r '.inbound // empty' "$dir/route.json") || error "Failed to read the bridge route"
+        check_inbound_hosts "$hosts" "$removed_inbound" "bridge inbound${bridge_tag:+ $bridge_tag}"
+    fi
     routes=$(list_routes) || error "Failed to read the remaining routes"
     if [ "$routes" = '[]' ]; then
         echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
@@ -1675,15 +1729,18 @@ verify_configured_bridge_hosts() {
 }
 
 remove_bridge_services() {
-    local profile hosts file
+    local profile hosts file conflict
     verify_haproxy_removal
     profile=$(read_panel_object_id /api/config-profiles "$DIR_BRIDGE/bridge-profile") ||
         error "Failed to read the bridge profile"
     if [ -n "$profile" ]; then
-        hosts=$(api_read /api/hosts) &&
-            jq -e --arg profile "$profile" '
-                type == "array" and all(.[]; .inbound.configProfileUuid != $profile)
-            ' <<< "$hosts" > /dev/null || error "Another host is using the bridge profile"
+        hosts=$(api_read /api/hosts) || error "Failed to fetch hosts from the panel"
+        conflict=$(jq -c --arg profile "$profile" '
+            first(.[] | select(.inbound.configProfileUuid == $profile))
+        ' <<< "$hosts") || error "Failed to check hosts for the bridge profile"
+        if [ -n "$conflict" ]; then
+            error_bound_host "$conflict" "bridge profile"
+        fi
     fi
     touch "$BRIDGE_REMOVAL_FILE" || error "Failed to save the bridge removal state"
     delete_object /api/nodes "$DIR_BRIDGE/bridge-node" &&
