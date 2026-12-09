@@ -1348,10 +1348,6 @@ setup_exit() {
     echo -e "${GREEN}${CHECK}${NC} XHTTP bridge prepared"
 
     echo
-    if [ -z "${1:-}" ]; then
-        echo -e "${YELLOW}${WARNING}${NC} Direct Reality access for $NODE_DOMAIN will pause until the XHTTP setup is complete."
-        echo
-    fi
     echo -e "${CYAN}${INFO}${NC} Switching node to XHTTP..."
     echo -e "${GRAY}  ${ARROW}${NC} Activating the exit profile"
     assign_profile "$node_uuid" "$(read_state "$dir/exit-profile")" "$(jq -cn --arg id "$exit_inbound" '[$id]')" &&
