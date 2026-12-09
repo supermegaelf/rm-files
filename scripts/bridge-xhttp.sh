@@ -1547,7 +1547,6 @@ restore_exit() {
     local block_title="${2:-}"
     local full_removal="${3:-false}"
     local can_cancel=false
-    local restore_choices="y/n"
     local route domain ip confirm node_uuid profile_uuid inbounds bridge_inbound exit_inbound squad
     if [ -f "$dir/removal-pending" ]; then
         if [ -n "$block_title" ]; then
@@ -1562,7 +1561,6 @@ restore_exit() {
     if [ ! -f "$dir/removing" ] && [ ! -f "$dir/local-restored" ] &&
         [ ! -f "$dir/direct-restored" ] && [ ! -f "$BRIDGE_REMOVAL_FILE" ]; then
         can_cancel=true
-        restore_choices="y/n, n only if the command was not run"
     fi
     if [ "$full_removal" != true ] && [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ]; then
         read_input confirm "Start restoring $domain? (y/n): " "$YELLOW"
@@ -1580,7 +1578,7 @@ restore_exit() {
     touch "$dir/removing" || error "Failed to save the node removal state"
     if [ ! -f "$dir/direct-restored" ]; then
         print_node_command "$domain" "$ip"
-        read_input confirm "Is the previous node configuration restored? ($restore_choices): " "$YELLOW"
+        read_input confirm "Is the previous node configuration restored? (y/n): " "$YELLOW"
         echo
         if [ "$can_cancel" = true ] && [[ "$confirm" = n || "$confirm" = N ]]; then
             rm -f -- "$dir/removing" || error "Failed to cancel node removal"
