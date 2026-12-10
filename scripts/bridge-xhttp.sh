@@ -209,12 +209,43 @@ install_system_packages() {
                 touch "$DIR_BRIDGE/haproxy.enabled" || error "Failed to save HAProxy state"
             fi
         fi
-        cp -p /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.before" || error "Failed to save HAProxy configuration"
+        replace_haproxy_config /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.before" ||
+            error "Failed to save HAProxy configuration"
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring UFW firewall"
     configure_bridge_firewall
     echo -e "${GREEN}${CHECK}${NC} System packages configured"
+}
+
+read_ssh_ports() {
+    local ssh_port config
+    read -r _ _ _ ssh_port <<< "${SSH_CONNECTION:-}"
+    if [ -z "$ssh_port" ]; then
+        read -r _ _ ssh_port <<< "${SSH_CLIENT:-}"
+    fi
+    if [ -n "$ssh_port" ]; then
+        [[ "$ssh_port" =~ ^[0-9]+$ ]] || return 1
+        printf '%s\n' "$ssh_port"
+        return 0
+    fi
+
+    config=$(sshd -T) || return 1
+    awk '
+        $1 == "listenaddress" && $2 ~ /:[0-9]+$/ {
+            sub(/^.*:/, "", $2)
+            listeners[$2] = 1
+            has_listeners = 1
+        }
+        $1 == "port" && $2 ~ /^[0-9]+$/ { ports[$2] = 1 }
+        END {
+            if (has_listeners) {
+                for (port in listeners) print port
+            } else {
+                for (port in ports) print port
+            }
+        }
+    ' <<< "$config"
 }
 
 configure_bridge_firewall() {
@@ -232,14 +263,21 @@ configure_bridge_firewall() {
             error "Failed to allow the panel IP"
     fi
     if [[ "$status" != 'Status: active'* ]]; then
-        local ssh_port
-        ssh_port=$(sshd -T | awk '$1 == "port" { print $2; exit }')
-        [[ "$ssh_port" =~ ^[0-9]+$ ]] || error "Could not determine the SSH port for UFW"
-        if ! grep -Eq "^ufw allow $ssh_port/tcp([[:space:]]|$)" <<< "$rules"; then
-            state_file "$DIR_BRIDGE/ssh-ufw.owned" "$ssh_port" &&
-                ufw allow "$ssh_port/tcp" comment 'Bridge XHTTP SSH' >&2 ||
+        local ssh_ports ssh_port owned_ports
+        ssh_ports=$(read_ssh_ports) && [ -n "$ssh_ports" ] || error "Could not determine the SSH ports for UFW"
+        owned_ports=$(read_state "$DIR_BRIDGE/ssh-ufw.owned") || error "Failed to read the bridge SSH firewall state"
+        while IFS= read -r ssh_port; do
+            if grep -Eq "^ufw allow $ssh_port/tcp([[:space:]]|$)" <<< "$rules"; then
+                continue
+            fi
+            if ! grep -Fxq "$ssh_port" <<< "$owned_ports"; then
+                [ -z "$owned_ports" ] || owned_ports+=$'\n'
+                owned_ports+="$ssh_port"
+                state_file "$DIR_BRIDGE/ssh-ufw.owned" "$owned_ports" || error "Failed to save the bridge SSH firewall state"
+            fi
+            ufw allow "$ssh_port/tcp" comment 'Bridge XHTTP SSH' >&2 ||
                 error "Failed to allow SSH before enabling UFW"
-        fi
+        done <<< "$ssh_ports"
         touch "$DIR_BRIDGE/ufw.was-inactive" && ufw --force enable >&2 || error "Failed to enable UFW"
     fi
 }
@@ -400,33 +438,12 @@ panel_object_id() {
     ' <<< "$object"
 }
 
-recover_panel_object() {
+report_unconfirmed_panel_object() {
     local path="$1"
-    local request="$2"
-    local objects="$3"
-    local object
-
-    object=$(jq -ce --arg path "$path" --argjson expected "$request" '
-        def ids: map(.uuid) | sort;
-        select(length == 1) | .[0] |
-        select(
-            if $path == "/api/config-profiles" then .config == $expected.config
-            elif $path == "/api/internal-squads" then (.inbounds | ids) == ($expected.inbounds | sort)
-            elif $path == "/api/nodes" then
-                .address == $expected.address and .port == $expected.port and .countryCode == $expected.countryCode and
-                .configProfile.activeConfigProfileUuid == $expected.configProfile.activeConfigProfileUuid and
-                (.configProfile.activeInbounds | ids) == ($expected.configProfile.activeInbounds | sort)
-            else
-                .status == $expected.status and .trafficLimitBytes == $expected.trafficLimitBytes and
-                (.expireAt | sub("\\.0+Z$"; "Z")) == $expected.expireAt and
-                (.activeInternalSquads | ids) == ($expected.activeInternalSquads | sort)
-            end
-        )
-    ' <<< "$objects") || {
-        printf 'Existing panel object does not uniquely match the saved request for %s\n' "$path" >&2
-        return 1
-    }
-    panel_object_id "$path" "$object"
+    local file="$2"
+    printf 'A panel object matches the name in %s, but ownership was not confirmed for %s. Verify the object in the panel before continuing.\n' \
+        "$file.request" "$path" >&2
+    return 1
 }
 
 create_object() {
@@ -442,6 +459,7 @@ create_object() {
     fi
     objects=$(find_panel_objects "$path" "$body") || return 1
     if [ -s "$intent" ]; then
+        [ "$objects" = '[]' ] || report_unconfirmed_panel_object "$path" "$file" || return 1
         if [ "$(cat "$intent")" != "$body" ]; then
             printf 'Saved creation request differs for %s\n' "$path" >&2
             return 1
@@ -458,12 +476,8 @@ create_object() {
         state_file "$intent" "$body" || return 1
     fi
 
-    if [ "$objects" = '[]' ]; then
-        result=$(api_write POST "$path" "$body") &&
-            object_id=$(panel_object_id "$path" "$result") || return 1
-    else
-        object_id=$(recover_panel_object "$path" "$body" "$objects") || return 1
-    fi
+    result=$(api_write POST "$path" "$body") &&
+        object_id=$(panel_object_id "$path" "$result") || return 1
     state_file "$file" "$object_id" && rm -f -- "$intent"
 }
 
@@ -475,11 +489,7 @@ read_panel_object_id() {
     uuid=$(read_state "$file") || return 1
     if [ -z "$uuid" ] && [ -s "$intent" ]; then
         request=$(cat "$intent") && objects=$(find_panel_objects "$path" "$request") || return 1
-        if [ "$objects" = '[]' ]; then
-            return 0
-        fi
-        uuid=$(recover_panel_object "$path" "$request" "$objects") || return 1
-        state_file "$file" "$uuid" || return 1
+        [ "$objects" = '[]' ] || report_unconfirmed_panel_object "$path" "$file" || return 1
     fi
     printf '%s\n' "$uuid"
 }
@@ -535,22 +545,49 @@ wait_for_inbound() {
     return 1
 }
 
+read_squad_inbounds() {
+    local squad_uuid="$1"
+    local squad
+    squad=$(api_read "/api/internal-squads/$squad_uuid") || return 1
+    jq -ce --arg uuid "$squad_uuid" '
+        select(.uuid == $uuid) | .inbounds | arrays |
+        map(.uuid) | select(all(.[]; type == "string" and length > 0)) | sort
+    ' <<< "$squad"
+}
+
 update_squad() {
     local squad_uuid="$1"
     local inbound_uuid="$2"
     local action="$3"
-    local squad body
-    squad=$(api_read "/api/internal-squads/$squad_uuid") || return 1
-    body=$(jq -ce --arg id "$inbound_uuid" --arg action "$action" '
-        {uuid, inbounds: ([.inbounds[].uuid] |
-            if $action == "add" then if index($id) then . else . + [$id] end
-            else map(select(. != $id)) end)}
-    ' <<< "$squad") || return 1
-    if jq -e --argjson requested "$body" '[.inbounds[].uuid] == $requested.inbounds' \
-        <<< "$squad" > /dev/null; then
-        return 0
-    fi
-    api_write PATCH /api/internal-squads "$body" > /dev/null
+    local current observed requested body attempt
+    local max_attempts=3
+
+    current=$(read_squad_inbounds "$squad_uuid") || return 1
+    for ((attempt=1; attempt<=max_attempts; attempt++)); do
+        requested=$(jq -ce --arg id "$inbound_uuid" --arg action "$action" '
+            if $action == "add" then if index($id) then . else (. + [$id] | sort) end
+            else map(select(. != $id)) end
+        ' <<< "$current") || return 1
+        [ "$requested" != "$current" ] || return 0
+        body=$(jq -cn --arg uuid "$squad_uuid" --argjson inbounds "$requested" '{uuid:$uuid,inbounds:$inbounds}') ||
+            return 1
+
+        observed=$(read_squad_inbounds "$squad_uuid") || return 1
+        if [ "$observed" = "$current" ]; then
+            # Read back the state even if the PATCH response was lost.
+            api_write PATCH /api/internal-squads "$body" > /dev/null || true
+            observed=$(read_squad_inbounds "$squad_uuid") || return 1
+            if [ "$observed" = "$requested" ]; then
+                return 0
+            fi
+            printf 'Could not confirm the inbound update for squad %s\n' "$squad_uuid" >&2
+            return 1
+        fi
+        current="$observed"
+    done
+
+    printf 'Squad %s kept changing before the inbound update\n' "$squad_uuid" >&2
+    return 1
 }
 
 generate_xray_config() {
@@ -854,6 +891,25 @@ EOF
 # HAPROXY FUNCTIONS
 #===================
 
+replace_haproxy_config() {
+    local source="$1"
+    local target="$2"
+    local metadata="$source"
+    local temporary
+
+    target=$(readlink -f -- "$target") || return 1
+    [ ! -f "$target" ] || metadata="$target"
+    temporary=$(mktemp "$target.tmp.XXXXXX") || return 1
+    if cat -- "$source" > "$temporary" &&
+        cp --attributes-only --preserve=mode,ownership -- "$metadata" "$temporary" &&
+        mv -fT -- "$temporary" "$target"; then
+        return 0
+    fi
+
+    rm -f -- "$temporary"
+    return 1
+}
+
 generate_haproxy_config() {
     local source="$DIR_BRIDGE/haproxy.before"
     if ! cmp -s /etc/haproxy/haproxy.cfg "$source" && ! cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.next"; then
@@ -862,7 +918,7 @@ generate_haproxy_config() {
     if ! grep -Eq '^frontend[[:space:]]+main_front([[:space:]]|$)' "$source"; then
         [ -f "$DIR_BRIDGE/haproxy.owned" ] || error "Expected the frontend generated by bridge.sh"
         source="$DIR_BRIDGE/haproxy.base"
-        cat > "$source" <<'EOF'
+        cat > "$source" <<'EOF' || return 1
 global
     log /dev/log local0
     maxconn 50000
@@ -894,7 +950,7 @@ EOF
         }
         END { if (routes != 1) exit 1 }
     ' "$source" > "$DIR_BRIDGE/haproxy.next" || return 1
-    cat >> "$DIR_BRIDGE/haproxy.next" <<'EOF'
+    cat >> "$DIR_BRIDGE/haproxy.next" <<'EOF' || return 1
 
 backend xhttp_bridge_backend
     timeout tunnel 1h
@@ -902,7 +958,7 @@ backend xhttp_bridge_backend
 EOF
     echo -e "${GRAY}  ${ARROW}${NC} Validating configuration"
     haproxy -c -f "$DIR_BRIDGE/haproxy.next" >&2 &&
-        cp -- "$DIR_BRIDGE/haproxy.next" /etc/haproxy/haproxy.cfg
+        replace_haproxy_config "$DIR_BRIDGE/haproxy.next" /etc/haproxy/haproxy.cfg
 }
 
 reload_haproxy() {
@@ -1803,31 +1859,37 @@ remove_node() {
     show_node_removed
 }
 
-remove_owned_ufw_rule() {
-    local marker="$1"
-    local rule="$2"
-    shift 2
-    [ -f "$marker" ] || return 0
-
+remove_ufw_rule() {
+    local rule="$1"
+    shift
     local rules
     rules=$(LC_ALL=C ufw show added) || return 1
     if grep -Fxq "$rule" <<< "$rules"; then
         ufw --force delete "$@" >&2 || return 1
     fi
-    rm -f -- "$marker"
+}
+
+remove_owned_ufw_rule() {
+    local marker="$1"
+    shift
+    [ -f "$marker" ] || return 0
+    remove_ufw_rule "$@" && rm -f -- "$marker"
 }
 
 restore_bridge_firewall() {
-    local ssh_port
+    local ssh_ports ssh_port
     if [ -f "$DIR_BRIDGE/ufw.was-inactive" ]; then
         ufw disable >&2 && rm -f -- "$DIR_BRIDGE/ufw.was-inactive" ||
             error "Failed to restore the previous UFW status"
     fi
     if [ -f "$DIR_BRIDGE/ssh-ufw.owned" ]; then
-        ssh_port=$(read_state "$DIR_BRIDGE/ssh-ufw.owned")
-        remove_owned_ufw_rule "$DIR_BRIDGE/ssh-ufw.owned" \
-            "ufw allow $ssh_port/tcp comment 'Bridge XHTTP SSH'" allow "$ssh_port/tcp" ||
-            error "Failed to remove the bridge SSH firewall rule"
+        ssh_ports=$(read_state "$DIR_BRIDGE/ssh-ufw.owned") || error "Failed to read the bridge SSH firewall state"
+        while IFS= read -r ssh_port; do
+            [[ "$ssh_port" =~ ^[0-9]+$ ]] || error "Invalid port in the bridge SSH firewall state"
+            remove_ufw_rule "ufw allow $ssh_port/tcp comment 'Bridge XHTTP SSH'" allow "$ssh_port/tcp" ||
+                error "Failed to remove the bridge SSH firewall rule"
+        done <<< "$ssh_ports"
+        rm -f -- "$DIR_BRIDGE/ssh-ufw.owned" || error "Failed to clear the bridge SSH firewall state"
     fi
     remove_owned_ufw_rule "$DIR_BRIDGE/panel-ufw.owned" \
         "ufw allow from $PANEL_IP to any port 2222 proto tcp comment 'Bridge XHTTP panel'" \
@@ -1899,7 +1961,9 @@ remove_bridge_services() {
             systemctl disable --now haproxy >&2 || error "Failed to stop and disable HAProxy"
             apt-get -o DPkg::Lock::Timeout=120 purge -y haproxy >&2 || error "Failed to purge HAProxy"
         else
-            cp -- "$DIR_BRIDGE/haproxy.before" /etc/haproxy/haproxy.cfg || error "Failed to restore HAProxy configuration"
+            haproxy -c -f "$DIR_BRIDGE/haproxy.before" >&2 &&
+                replace_haproxy_config "$DIR_BRIDGE/haproxy.before" /etc/haproxy/haproxy.cfg ||
+                error "Failed to restore HAProxy configuration"
             if [ -f "$DIR_BRIDGE/haproxy.active" ]; then
                 reload_haproxy || error "Failed to reload HAProxy"
             else
