@@ -258,6 +258,14 @@ load_credentials() {
     PANEL_URL="https://$PANEL_DOMAIN"
 }
 
+check_exit_setup_state() {
+    local dir="$DIR_BRIDGE/nodes/$NODE_DOMAIN"
+
+    [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ] && [ ! -f "$dir/removal-pending" ] ||
+        error "Finish removing this node before adding it again"
+    [ ! -f "$dir/active" ] || error "Node domain $NODE_DOMAIN is already configured"
+}
+
 input_bridge_settings() {
     [ ! -e /opt/remnanode/docker-compose.yml ] && [ ! -e /opt/remnanode/.env-node ] &&
         [ ! -e /opt/remnanode/nginx.conf ] &&
@@ -270,6 +278,7 @@ input_bridge_settings() {
     input_node_domain
     input_node_ip
     get_bridge_ip
+    check_exit_setup_state
 
     BRIDGE_DOMAIN="$NODE_DOMAIN"
     CERT_DOMAIN="$NODE_DOMAIN"
@@ -1368,11 +1377,6 @@ check_pending_node_changes() {
 setup_exit() {
     local dir="$DIR_BRIDGE/nodes/$NODE_DOMAIN"
     local operation="${1:-Preparing XHTTP bridge}"
-    [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ] && [ ! -f "$dir/removal-pending" ] ||
-        error "Finish removing this node before adding it again"
-    if [ -f "$dir/active" ]; then
-        error "Node domain $NODE_DOMAIN is already configured"
-    fi
     echo -e "${CYAN}${INFO}${NC} ${operation}..."
     if [ ! -s "$dir/node.json" ]; then
         check_exit_https "$NODE_DOMAIN" "$NODE_IP" || error "The direct node HTTPS check failed"
@@ -1427,21 +1431,11 @@ setup_exit() {
     echo -e "${GREEN}${CHECK}${NC} XHTTP bridge prepared"
 
     echo
-    if [ ! -f "$dir/switching" ]; then
-        read_input confirm "Switch $NODE_DOMAIN to XHTTP and pause direct Reality access? (y/n): " "$YELLOW"
-        echo
-        if [[ "$confirm" != y && "$confirm" != Y ]]; then
-            echo -e "${YELLOW}${WARNING}${NC} Setup paused. Run Add node to continue or Remove node to discard the setup"
-            echo
-            exit 0
-        fi
-    fi
     node_uuid=$(jq -er '.uuid' "$dir/node.json") || error "Saved node UUID not found"
     verify_original_inbound "$dir" "$NODE_DOMAIN" "$NODE_IP"
     verify_saved_host "$dir" && verify_exit_profile "$dir" ||
         error "The exit node or profile has changed since setup"
     verify_original_access "$dir" || error "The original Reality profile or user squad access has changed for $NODE_DOMAIN"
-    touch "$dir/switching" || error "Failed to save the XHTTP switching state"
     echo -e "${CYAN}${INFO}${NC} Switching node to XHTTP..."
     echo -e "${GRAY}  ${ARROW}${NC} Activating the exit profile"
     assign_profile "$node_uuid" "$(read_state "$dir/exit-profile")" "$(jq -cn --arg id "$exit_inbound" '[$id]')" &&
@@ -1511,10 +1505,14 @@ add_node() {
     input_node_ip
     echo -e "${CYAN}Bridge IP: ${WHITE}${BRIDGE_IP}${NC}"
     check_pending_node_changes "$DIR_BRIDGE/nodes/$NODE_DOMAIN"
+    check_exit_setup_state
     if [ ! -f "$DIR_BRIDGE/haproxy.ready" ]; then
         install_bridge
         return
     fi
+    echo
+    echo -e "${GREEN}Updating panel${NC}"
+    echo -e "${GREEN}==============${NC}"
     echo
     setup_exit 'Adding node'
     echo
@@ -1561,15 +1559,6 @@ restore_exit() {
     if [ ! -f "$dir/removing" ] && [ ! -f "$dir/local-restored" ] &&
         [ ! -f "$dir/direct-restored" ] && [ ! -f "$BRIDGE_REMOVAL_FILE" ]; then
         can_cancel=true
-    fi
-    if [ "$full_removal" != true ] && [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ]; then
-        read_input confirm "Start restoring $domain? (y/n): " "$YELLOW"
-        echo
-        if [[ "$confirm" != y && "$confirm" != Y ]]; then
-            echo -e "${YELLOW}${WARNING}${NC} Cancelled"
-            echo
-            exit 0
-        fi
     fi
     verify_exit_restoration "$dir" || return 1
     if [ "$full_removal" = true ]; then
@@ -1678,6 +1667,9 @@ remove_node() {
     echo
     [[ "$selection" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$selection" -lt "$i" ] || error "Invalid selection"
     dir="${directories[$((selection - 1))]}"
+    echo -e "${GREEN}Removing node${NC}"
+    echo -e "${GREEN}=============${NC}"
+    echo
     if [ "${#directories[@]}" -gt 1 ] && [ ! -f "$dir/active" ] &&
         [ ! -f "$dir/removing" ] && [ ! -f "$dir/removal-pending" ] &&
         [ ! -s "$dir/exit-inbound" ] && [ ! -s "$dir/bridge-inbound" ]; then
@@ -1808,6 +1800,9 @@ remove_bridge_services() {
             error_bound_host "$conflict" "bridge profile"
         fi
     fi
+    echo -e "${GREEN}Removing bridge${NC}"
+    echo -e "${GREEN}===============${NC}"
+    echo
     touch "$BRIDGE_REMOVAL_FILE" || error "Failed to save the bridge removal state"
     for dir in "$DIR_BRIDGE"/nodes/*; do
         [ -d "$dir" ] && [ ! -e "$dir/route.json" ] && [ ! -f "$dir/removal-pending" ] || continue
@@ -1940,7 +1935,9 @@ main() {
                 echo -e "${YELLOW}${WARNING}${NC} This will restore all node hosts in the panel and remove the XHTTP bridge"
                 read_input confirm "Are you sure? (y/n): " "$YELLOW"
                 if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+                    echo
                     echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+                    echo
                     exit 0
                 fi
                 remove_bridge

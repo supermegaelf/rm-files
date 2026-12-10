@@ -282,6 +282,10 @@ configure_node() {
         validate_ip "$bridge_ip" || error "Invalid bridge IP"
     fi
 
+    echo -e "${GREEN}Configuring node${NC}"
+    echo -e "${GREEN}================${NC}"
+    echo
+
     if [ -f "$STATE_DIR/configured" ]; then
         echo -e "${CYAN}${INFO}${NC} Checking XHTTP configuration..."
         echo -e "${GRAY}  ${ARROW}${NC} Comparing the saved node configuration"
@@ -376,6 +380,9 @@ restore_node() {
             [ ! -e "$STATE_DIR/nginx.after" ] &&
             [ ! -e "$STATE_DIR/configured" ] && [ ! -e "$STATE_DIR/nginx-write-pending" ]
         }; then
+        echo -e "${GREEN}Checking node${NC}"
+        echo -e "${GREEN}=============${NC}"
+        echo
         echo -e "${CYAN}${INFO}${NC} Checking node configuration..."
         echo -e "${GRAY}  ${ARROW}${NC} Checking Nginx configuration and firewall rules"
         rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
@@ -433,6 +440,9 @@ restore_node() {
         error "The HTTPS firewall rule has changed"
     fi
 
+    echo
+    echo -e "${GREEN}Restoring node${NC}"
+    echo -e "${GREEN}==============${NC}"
     echo
     echo -e "${CYAN}${INFO}${NC} Restoring node configuration..."
     if [ "$interrupted_write" = true ]; then
