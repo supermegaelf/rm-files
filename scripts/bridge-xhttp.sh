@@ -292,6 +292,8 @@ input_bridge_settings() {
 #======================
 
 NODE_VERSION="3.2.2"
+BRIDGE_NGINX_IMAGE="nginx:1.28"
+BRIDGE_NGINX_CONF="/opt/remnanode/nginx.conf"
 
 state_file() {
     local file="$1"
@@ -612,18 +614,19 @@ list_routes() (
     done | jq -sc '.'
 )
 
-write_bridge_nginx() {
+generate_bridge_nginx() {
     local routes="$1"
-    local path port
-    install -d -m 755 /opt/remnanode || return 1
-    {
-        cat <<'EOF'
+    local route_rows path port
+    route_rows=$(jq -er 'select(type == "array" and length > 0) | .[] | [.path,.port] | @tsv' <<< "$routes") ||
+        return 1
+
+    cat <<'EOF' || return 1
 map $http_upgrade $connection_upgrade {
     default upgrade;
     "" close;
 }
 EOF
-        cat <<EOF
+    cat <<EOF || return 1
 
 server {
     listen 127.0.0.1:8443 ssl;
@@ -632,8 +635,8 @@ server {
     ssl_certificate_key /etc/nginx/ssl/$CERT_DOMAIN/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
 EOF
-        while IFS=$'\t' read -r path port; do
-            cat <<EOF
+    while IFS=$'\t' read -r path port; do
+        cat <<EOF || return 1
 
     location = $path {
         proxy_pass http://127.0.0.1:$port;
@@ -646,16 +649,50 @@ EOF
         proxy_send_timeout 3600s;
     }
 EOF
-        done < <(jq -r '.[] | [.path,.port] | @tsv' <<< "$routes")
-        cat <<'EOF'
+    done <<< "$route_rows"
+    cat <<'EOF'
 
     location / {
         return 404;
     }
 }
 EOF
-    } > "$DIR_BRIDGE/nginx.next" || return 1
-    cat "$DIR_BRIDGE/nginx.next" > /opt/remnanode/nginx.conf
+}
+
+validate_bridge_nginx() {
+    local config="$1"
+    local cert_dir="/etc/letsencrypt/live/$CERT_DOMAIN"
+    local nginx_cert_dir="/etc/nginx/ssl/$CERT_DOMAIN"
+
+    docker run --rm --network none --entrypoint nginx \
+        --mount "type=bind,src=$config,dst=/etc/nginx/conf.d/default.conf,readonly" \
+        --mount "type=bind,src=$cert_dir/fullchain.pem,dst=$nginx_cert_dir/fullchain.pem,readonly" \
+        --mount "type=bind,src=$cert_dir/privkey.pem,dst=$nginx_cert_dir/privkey.pem,readonly" \
+        "$BRIDGE_NGINX_IMAGE" -t >&2
+}
+
+write_bridge_nginx() {
+    local routes="$1"
+    local candidate="$DIR_BRIDGE/nginx.next"
+
+    generate_bridge_nginx "$routes" > "$candidate" && validate_bridge_nginx "$candidate" || return 1
+    install -d -m 755 "${BRIDGE_NGINX_CONF%/*}" || return 1
+
+    if [ ! -e "$BRIDGE_NGINX_CONF" ]; then
+        [ ! -f "$DIR_BRIDGE/containers" ] &&
+            cp -- "$candidate" "$BRIDGE_NGINX_CONF.tmp" &&
+            mv -fT -- "$BRIDGE_NGINX_CONF.tmp" "$BRIDGE_NGINX_CONF"
+        return $?
+    fi
+
+    if cmp -s "$candidate" "$BRIDGE_NGINX_CONF"; then
+        return 0
+    fi
+
+    cp -- "$BRIDGE_NGINX_CONF" "$DIR_BRIDGE/nginx.before" &&
+        touch "$DIR_BRIDGE/nginx.pending" || return 1
+    # Keep the inode used by the existing Docker bind mount.
+    cat -- "$candidate" > "$BRIDGE_NGINX_CONF"
 }
 
 write_bridge_compose() {
@@ -665,7 +702,7 @@ write_bridge_compose() {
     cat > /opt/remnanode/docker-compose.yml <<EOF
 services:
   remnawave-nginx:
-    image: nginx:1.28
+    image: $BRIDGE_NGINX_IMAGE
     container_name: remnawave-nginx
     hostname: remnawave-nginx
     restart: always
@@ -715,6 +752,42 @@ EOF
 reload_bridge_nginx() {
     (cd /opt/remnanode && docker compose exec -T remnawave-nginx nginx -t &&
         docker compose exec -T remnawave-nginx nginx -s reload) >&2
+}
+
+restore_bridge_nginx() {
+    [ -f "$DIR_BRIDGE/nginx.pending" ] || return 0
+
+    echo -e "${CYAN}${INFO}${NC} Restoring the previous Nginx configuration..."
+    local backup="$DIR_BRIDGE/nginx.before"
+    [ -s "$backup" ] && [ -f "$BRIDGE_NGINX_CONF" ] || return 1
+    if ! cmp -s "$backup" "$BRIDGE_NGINX_CONF"; then
+        cat -- "$backup" > "$BRIDGE_NGINX_CONF" || return 1
+    fi
+
+    local running
+    running=$(cd /opt/remnanode && docker compose ps --status running --services remnawave-nginx) || return 1
+    if [ "$running" = remnawave-nginx ]; then
+        reload_bridge_nginx || return 1
+    elif [ -f "$DIR_BRIDGE/containers" ]; then
+        (cd /opt/remnanode && docker compose up -d --no-deps remnawave-nginx &&
+            docker compose exec -T remnawave-nginx nginx -t) >&2 || return 1
+    fi
+
+    rm -f -- "$DIR_BRIDGE/nginx.pending" || return 1
+    echo -e "${GREEN}${CHECK}${NC} Nginx configuration restored"
+    echo
+}
+
+finish_bridge_run() {
+    local status="$1"
+
+    if ! restore_bridge_nginx; then
+        cat "$COMMAND_LOG" >> "$DIR_BRIDGE/errors.log"
+        echo -e "${RED}${CROSS}${NC} Failed to restore Nginx. Run this script again to retry. See $DIR_BRIDGE/errors.log"
+        status=1
+    fi
+    rm -f -- "$COMMAND_LOG"
+    exit "$status"
 }
 
 has_bridge_certificate() {
@@ -1427,6 +1500,7 @@ setup_exit() {
         error "The panel cannot reach the bridge inbound"
     echo -e "${GRAY}  ${ARROW}${NC} Checking WebSocket routes through HAProxy"
     check_bridge_routes "$routes" || error "The bridge WebSocket check failed"
+    rm -f -- "$DIR_BRIDGE/nginx.pending" || error "Failed to confirm the Nginx update"
 
     echo -e "${GREEN}${CHECK}${NC} XHTTP bridge prepared"
 
@@ -1720,6 +1794,7 @@ remove_node() {
     reload_bridge_nginx || error "Failed to reload Nginx"
     echo -e "${GRAY}  ${ARROW}${NC} Checking remaining WebSocket routes through HAProxy"
     check_bridge_routes "$routes" || error "A remaining bridge WebSocket route did not respond"
+    rm -f -- "$DIR_BRIDGE/nginx.pending" || error "Failed to confirm the Nginx update"
     rm -f -- "$DIR_BRIDGE/errors.log" "$DIR_BRIDGE/exit-check.log" ||
         error "Failed to remove the bridge error log"
     clear_exit_state "$dir" || error "Failed to remove the restored node state"
@@ -1844,7 +1919,7 @@ remove_bridge_services() {
         if [ -f /opt/remnanode/docker-compose.yml ]; then
             (cd /opt/remnanode && docker compose down) >&2 || error "Failed to remove bridge containers"
         fi
-        rm -f -- /opt/remnanode/docker-compose.yml /opt/remnanode/nginx.conf /opt/remnanode/.env-node ||
+        rm -f -- /opt/remnanode/docker-compose.yml "$BRIDGE_NGINX_CONF" "$BRIDGE_NGINX_CONF.tmp" /opt/remnanode/.env-node ||
             error "Failed to remove bridge files"
     elif [ -f "$DIR_BRIDGE/nginx.next" ] && [ ! -L /opt/remnanode/nginx.conf ] &&
         cmp -s "$DIR_BRIDGE/nginx.next" /opt/remnanode/nginx.conf; then
@@ -1860,7 +1935,7 @@ remove_bridge_services() {
         clear_exit_state "${file%/*}" || error "Failed to remove the restored node state"
     done
     rm -f -- "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
-        "$DIR_BRIDGE"/haproxy.{before,base,next,owned,active,enabled,ready,restored} "$DIR_BRIDGE/nginx.next" \
+        "$DIR_BRIDGE"/haproxy.{before,base,next,owned,active,enabled,ready,restored} "$DIR_BRIDGE"/nginx.{before,next,pending} \
         "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/exit-check.log" "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove bridge state"
     rm -f -- "$CREDS_FILE" "$BRIDGE_REMOVAL_FILE" || error "Failed to clear the bridge removal state"
@@ -1917,6 +1992,10 @@ main() {
     prepare_error_log
     exec 9>"$DIR_BRIDGE/lock" || error "Failed to open the bridge lock file"
     flock -n 9 || error "Another bridge operation is running"
+    restore_bridge_nginx || error "Failed to restore the previous Nginx configuration"
+    trap 'finish_bridge_run "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     show_main_menu
     read_input SETUP_TYPE "Enter your choice: "
