@@ -2987,7 +2987,6 @@ install_node() {
 
     create_node
 
-    echo
     echo -e "${GREEN}Configuring panel${NC}"
     echo -e "${GREEN}=================${NC}"
     echo
