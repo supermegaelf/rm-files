@@ -302,6 +302,7 @@ load_saved_node_credentials() {
         source "$NODE_CREDS_FILE"
         PANEL_NODE_URL="https://${PANEL_NODE_DOMAIN}"
     else
+        echo
         input_panel_ip
         input_node_panel_domain
         input_node_api_token
@@ -3081,7 +3082,6 @@ main() {
             echo -e "${PURPLE}==============${NC}"
             echo -e "${WHITE}Node Deletion${NC}"
             echo -e "${PURPLE}==============${NC}"
-            echo
             load_saved_node_credentials
             ;;
         4)
