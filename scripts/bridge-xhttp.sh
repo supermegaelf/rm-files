@@ -310,6 +310,7 @@ check_exit_setup_state() {
 }
 
 input_bridge_settings() {
+    local response
     [ ! -e /opt/remnanode/docker-compose.yml ] && [ ! -e /opt/remnanode/.env-node ] &&
         [ ! -e /opt/remnanode/nginx.conf ] &&
         [ ! -e /etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge ] ||
@@ -318,7 +319,7 @@ input_bridge_settings() {
     read_input PANEL_IP "Panel IP address: "
     validate_ip "$PANEL_IP" || error "Invalid panel IP"
     input_api_token
-    api_read /api/nodes > /dev/null ||
+    response=$(api_request GET /api/nodes '' true) && [ "${response##*$'\n'}" = 200 ] ||
         error "Failed to access the panel API. Check the panel domain and API token"
     input_node_domain
     input_node_ip
@@ -524,31 +525,41 @@ assign_profile() {
     local node_uuid="$1"
     local profile_uuid="$2"
     local inbounds="$3"
-    local node status_change attempt
-    node=$(api_read "/api/nodes/$node_uuid") || return 1
-    if jq -e --arg uuid "$node_uuid" --arg profile "$profile_uuid" --argjson inbounds "$inbounds" '
-        .uuid == $uuid and .isConnected and
-        .configProfile.activeConfigProfileUuid == $profile and
-        (.configProfile.activeInbounds | map(.uuid) | sort) == ($inbounds | sort)
-    ' <<< "$node" > /dev/null; then
-        return 0
-    fi
-    api_write PATCH /api/nodes "$(jq -cn \
+    local node body attempt
+    local previous_status=null
+    local max_attempts=30
+    local deadline=$((SECONDS + 60))
+
+    body=$(jq -cn \
         --arg uuid "$node_uuid" --arg profile "$profile_uuid" --argjson inbounds "$inbounds" \
-        '{uuid:$uuid, configProfile:{activeConfigProfileUuid:$profile,activeInbounds:$inbounds}}')" > /dev/null ||
+        '{uuid:$uuid, configProfile:{activeConfigProfileUuid:$profile,activeInbounds:$inbounds}}') ||
         return 1
 
-    # The panel restarts Xray in the background and reports the previous status until it finishes.
-    status_change=$(jq -r '.lastStatusChange // ""' <<< "$node") || return 1
-    for ((attempt=1; attempt<=30; attempt++)); do
-        sleep 2
-        node=$(api_read "/api/nodes/$node_uuid") || return 1
-        if jq -e --arg previous "$status_change" \
-            '(.isConnecting | not) and (.lastStatusChange // "") != $previous' <<< "$node" > /dev/null; then
+    for ((attempt=1; attempt<=max_attempts && SECONDS<deadline; attempt++)); do
+        [ "$attempt" -eq 1 ] || sleep 2
+        [ "$SECONDS" -lt "$deadline" ] || break
+        node=$(api_read "/api/nodes/$node_uuid") || continue
+
+        if jq -e --argjson expected "$body" --argjson previous "$previous_status" '
+            .uuid == $expected.uuid and .isConnected == true and .isConnecting == false and .lastStatusMessage == null and
+            .configProfile.activeConfigProfileUuid == $expected.configProfile.activeConfigProfileUuid and
+            (.configProfile.activeInbounds | map(.uuid) | sort) == ($expected.configProfile.activeInbounds | sort) and
+            ($previous == null or (.lastStatusChange != null and .lastStatusChange != $previous.lastStatusChange))
+        ' <<< "$node" > /dev/null; then
             return 0
         fi
+
+        # Wait for an in-progress start before requesting another one, and send the PATCH only once.
+        if [ "$previous_status" = null ] && [ "$SECONDS" -lt "$deadline" ] && jq -e --arg uuid "$node_uuid" '
+            .uuid == $uuid and .isConnecting == false
+        ' <<< "$node" > /dev/null; then
+            previous_status=$(jq -c '{lastStatusChange}' <<< "$node") || return 1
+            api_write PATCH /api/nodes "$body" > /dev/null || return 1
+            deadline=$((SECONDS + 60))
+            attempt=0
+        fi
     done
-    printf 'The panel did not apply the new profile to node %s\n' "$node_uuid" >&2
+    printf 'Node %s did not become ready with the requested profile\n' "$node_uuid" >&2
     return 1
 }
 
@@ -1711,8 +1722,8 @@ restore_exit() {
     route=$(cat "$dir/route.json") || return 1
     domain=$(jq -er '.domain' <<< "$route") && ip=$(jq -er '.ip' <<< "$route") || return 1
     exit_inbound=$(read_state "$dir/exit-inbound") && bridge_inbound=$(read_state "$dir/bridge-inbound") || return 1
-    if [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ] &&
-        [ ! -f "$BRIDGE_REMOVAL_FILE" ]; then
+    if [ ! -f "$dir/removing" ] && [ ! -f "$dir/local-restored" ] &&
+        [ ! -f "$dir/direct-restored" ] && [ ! -f "$BRIDGE_REMOVAL_FILE" ]; then
         can_cancel=true
     fi
     verify_exit_restoration "$dir" || return 1
@@ -1771,7 +1782,7 @@ restore_exit() {
 
 clear_exit_state() {
     local dir="$1"
-    rm -f -- "$dir"/{active,node.json,host.json,squads.json,bridge-inbound,exit-inbound,direct-restored,removing,exit-profile,exit-profile.request} &&
+    rm -f -- "$dir"/{active,switching,node.json,host.json,squads.json,bridge-inbound,exit-inbound,local-restored,direct-restored,removing,exit-profile,exit-profile.request} &&
         rm -f -- "$dir"/{node.json,host.json,squads.json,bridge-inbound,exit-inbound,exit-profile,exit-profile.request,route.json}.tmp &&
         rm -f -- "$dir/route.json" "$dir/removal-pending" &&
         rmdir -- "$dir"
@@ -1784,10 +1795,11 @@ clear_unrouted_exit_state() {
     [ ! -L "$dir" ] || return 1
     unexpected=$(find "$dir" -mindepth 1 -maxdepth 1 \
         \( ! -type f -o ! \( -name node.json -o -name host.json -o -name squads.json \
+        -o -name switching -o -name local-restored \
         -o -name node.json.tmp -o -name host.json.tmp -o -name squads.json.tmp -o -name route.json.tmp \) \) \
         -print -quit) || return 1
     [ -z "$unexpected" ] || return 1
-    rm -f -- "$dir"/{node.json,host.json,squads.json,node.json.tmp,host.json.tmp,squads.json.tmp,route.json.tmp} &&
+    rm -f -- "$dir"/{node.json,host.json,squads.json,switching,local-restored,node.json.tmp,host.json.tmp,squads.json.tmp,route.json.tmp} &&
         rmdir -- "$dir"
 }
 
