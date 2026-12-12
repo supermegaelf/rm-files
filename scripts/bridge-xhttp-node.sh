@@ -340,13 +340,13 @@ configure_node() {
     echo -e "${GRAY}  ${ARROW}${NC} Restricting port 443 to the bridge"
     ufw allow from "$bridge_ip" to any port 443 proto tcp comment 'Bridge XHTTP' >&2 &&
         ufw --force delete allow 443/tcp >&2 ||
-        error "Failed to update UFW"
+        error "Failed to update UFW. Run Restore to return to the previous configuration"
 
     echo -e "${GRAY}  ${ARROW}${NC} Applying Nginx configuration"
     write_nginx_config "$STATE_DIR/nginx.after" &&
         reload_nginx &&
         wait_for_nginx_port open ||
-        error "Failed to activate XHTTP"
+        error "Failed to activate XHTTP. Run Restore to return to the previous configuration"
     rm -f -- "$STATE_DIR/nginx-write-pending" && touch "$STATE_DIR/configured" ||
         error "Failed to record node configuration"
     echo -e "${GREEN}${CHECK}${NC} XHTTP configured"

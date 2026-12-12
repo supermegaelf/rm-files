@@ -29,7 +29,7 @@ BRIDGE_REMOVAL_FILE="$DIR_BRIDGE/bridge-removing"
 
 validate_domain() {
     local domain=$1
-    if [[ "$domain" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]] && [[ ! "$domain" =~ [[:space:]] ]]; then
+    if [[ "$domain" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*\.[a-zA-Z]{2,}$ ]]; then
         return 0
     fi
     return 1
@@ -54,6 +54,11 @@ validate_ip() {
 
 error() {
     local message="$1"
+    # Inside $(...) stdout is captured, so keep the reason in the command log for the caller.
+    if [ "$BASHPID" != "$$" ]; then
+        printf '%s\n' "$message" >&2
+        exit 1
+    fi
     if [ -n "${COMMAND_LOG:-}" ] &&
         { printf '%s\n' "$message"; cat "$COMMAND_LOG"; } > "$DIR_BRIDGE/errors.log"; then
         message="$message. See $DIR_BRIDGE/errors.log"
@@ -313,6 +318,8 @@ input_bridge_settings() {
     read_input PANEL_IP "Panel IP address: "
     validate_ip "$PANEL_IP" || error "Invalid panel IP"
     input_api_token
+    api_read /api/nodes > /dev/null ||
+        error "Failed to access the panel API. Check the panel domain and API token"
     input_node_domain
     input_node_ip
     get_bridge_ip
@@ -517,7 +524,7 @@ assign_profile() {
     local node_uuid="$1"
     local profile_uuid="$2"
     local inbounds="$3"
-    local node
+    local node status_change attempt
     node=$(api_read "/api/nodes/$node_uuid") || return 1
     if jq -e --arg uuid "$node_uuid" --arg profile "$profile_uuid" --argjson inbounds "$inbounds" '
         .uuid == $uuid and .isConnected and
@@ -528,20 +535,38 @@ assign_profile() {
     fi
     api_write PATCH /api/nodes "$(jq -cn \
         --arg uuid "$node_uuid" --arg profile "$profile_uuid" --argjson inbounds "$inbounds" \
-        '{uuid:$uuid, configProfile:{activeConfigProfileUuid:$profile,activeInbounds:$inbounds}}')" > /dev/null
+        '{uuid:$uuid, configProfile:{activeConfigProfileUuid:$profile,activeInbounds:$inbounds}}')" > /dev/null ||
+        return 1
+
+    # The panel restarts Xray in the background and reports the previous status until it finishes.
+    status_change=$(jq -r '.lastStatusChange // ""' <<< "$node") || return 1
+    for ((attempt=1; attempt<=30; attempt++)); do
+        sleep 2
+        node=$(api_read "/api/nodes/$node_uuid") || return 1
+        if jq -e --arg previous "$status_change" \
+            '(.isConnecting | not) and (.lastStatusChange // "") != $previous' <<< "$node" > /dev/null; then
+            return 0
+        fi
+    done
+    printf 'The panel did not apply the new profile to node %s\n' "$node_uuid" >&2
+    return 1
 }
 
 wait_for_inbound() {
     local node_uuid="$1"
     local inbound_uuid="$2"
-    local attempt
-    for ((attempt=1; attempt<=10; attempt++)); do
-        if api_read "/api/nodes/$node_uuid" | jq -e --arg inbound "$inbound_uuid" \
-            '.isConnected and any(.configProfile.activeInbounds[]; .uuid == $inbound)' > /dev/null; then
+    local attempt node=""
+    for ((attempt=1; attempt<=30; attempt++)); do
+        # A stale status message means the last Xray start on the node failed.
+        if node=$(api_read "/api/nodes/$node_uuid") && jq -e --arg inbound "$inbound_uuid" '
+            .isConnected and (.isConnecting | not) and .lastStatusMessage == null and
+            any(.configProfile.activeInbounds[]; .uuid == $inbound)
+        ' <<< "$node" > /dev/null; then
             return 0
         fi
         sleep 2
     done
+    jq -r '"Node \(.name // .uuid) status: \(.lastStatusMessage // "not connected")"' <<< "$node" >&2
     return 1
 }
 
@@ -1581,10 +1606,10 @@ setup_exit() {
     echo -e "${CYAN}${INFO}${NC} Checking XHTTP connection..."
     echo -e "${GRAY}  ${ARROW}${NC} Checking HTTPS on the node"
     check_exit_https "$NODE_DOMAIN" "$NODE_IP" ||
-        error "The bridge cannot reach the exit over HTTP/2 with a valid certificate"
+        error "The bridge cannot reach the exit over HTTP/2 with a valid certificate. Run Add node to retry or Remove node to restore direct access"
     echo -e "${GRAY}  ${ARROW}${NC} Checking XHTTP traffic through the exit"
     check_xhttp_exit "$(jq -sc '.' "$dir/route.json")" ||
-        error "XHTTP traffic check failed"
+        error "XHTTP traffic check failed. Run Add node to retry or Remove node to restore direct access"
     echo -e "${GREEN}${CHECK}${NC} XHTTP connection verified"
 
     echo
@@ -1686,8 +1711,8 @@ restore_exit() {
     route=$(cat "$dir/route.json") || return 1
     domain=$(jq -er '.domain' <<< "$route") && ip=$(jq -er '.ip' <<< "$route") || return 1
     exit_inbound=$(read_state "$dir/exit-inbound") && bridge_inbound=$(read_state "$dir/bridge-inbound") || return 1
-    if [ ! -f "$dir/removing" ] && [ ! -f "$dir/local-restored" ] &&
-        [ ! -f "$dir/direct-restored" ] && [ ! -f "$BRIDGE_REMOVAL_FILE" ]; then
+    if [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ] &&
+        [ ! -f "$BRIDGE_REMOVAL_FILE" ]; then
         can_cancel=true
     fi
     verify_exit_restoration "$dir" || return 1
@@ -1718,7 +1743,7 @@ restore_exit() {
     assign_profile "$node_uuid" "$profile_uuid" "$inbounds" ||
         error "Failed to restore the original node profile in the panel"
     wait_for_inbound "$node_uuid" "$(jq -r '.[0]' <<< "$inbounds")" ||
-        error "The original node inbound did not become ready"
+        error "The original node inbound did not become ready. Check that the node configuration is restored and run the removal again"
     check_exit_https "$domain" "$ip" true ||
         error "The restored node did not respond over direct HTTPS with HTTP/2"
     touch "$dir/direct-restored" || error "Failed to save the verified node restoration"
@@ -1746,7 +1771,7 @@ restore_exit() {
 
 clear_exit_state() {
     local dir="$1"
-    rm -f -- "$dir"/{active,switching,node.json,host.json,squads.json,bridge-inbound,exit-inbound,local-restored,direct-restored,removing,exit-profile,exit-profile.request} &&
+    rm -f -- "$dir"/{active,node.json,host.json,squads.json,bridge-inbound,exit-inbound,direct-restored,removing,exit-profile,exit-profile.request} &&
         rm -f -- "$dir"/{node.json,host.json,squads.json,bridge-inbound,exit-inbound,exit-profile,exit-profile.request,route.json}.tmp &&
         rm -f -- "$dir/route.json" "$dir/removal-pending" &&
         rmdir -- "$dir"
@@ -1811,7 +1836,7 @@ remove_node() {
                 error "The pending node or host has changed since setup"
             echo -e "${CYAN}${INFO}${NC} Removing pending node..."
             echo -e "${GRAY}  ${ARROW}${NC} Removing saved state for ${dir##*/}"
-            rm -f -- "$DIR_BRIDGE/errors.log" "$DIR_BRIDGE/exit-check.log" ||
+            rm -f -- "$DIR_BRIDGE/errors.log" ||
                 error "Failed to remove the bridge error log"
             clear_exit_state "$dir" || error "Failed to remove pending node state"
             echo -e "${GREEN}${CHECK}${NC} Saved state removed"
@@ -1851,7 +1876,7 @@ remove_node() {
     echo -e "${GRAY}  ${ARROW}${NC} Checking remaining WebSocket routes through HAProxy"
     check_bridge_routes "$routes" || error "A remaining bridge WebSocket route did not respond"
     rm -f -- "$DIR_BRIDGE/nginx.pending" || error "Failed to confirm the Nginx update"
-    rm -f -- "$DIR_BRIDGE/errors.log" "$DIR_BRIDGE/exit-check.log" ||
+    rm -f -- "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove the bridge error log"
     clear_exit_state "$dir" || error "Failed to remove the restored node state"
     echo -e "${GREEN}${CHECK}${NC} Bridge configuration updated"
@@ -2000,7 +2025,7 @@ remove_bridge_services() {
     done
     rm -f -- "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
         "$DIR_BRIDGE"/haproxy.{before,base,next,owned,active,enabled,ready,restored} "$DIR_BRIDGE"/nginx.{before,next,pending} \
-        "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/exit-check.log" "$DIR_BRIDGE/errors.log" ||
+        "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove bridge state"
     rm -f -- "$CREDS_FILE" "$BRIDGE_REMOVAL_FILE" || error "Failed to clear the bridge removal state"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
