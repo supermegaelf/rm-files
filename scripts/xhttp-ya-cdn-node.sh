@@ -21,9 +21,7 @@ readonly ARROW="→"
 
 DIR_REMNAWAVE="/usr/local/remnawave/"
 
-SCRIPT_VERSION="1.0.0"
 NODE_VERSION="3.4.1"
-OWNCLOUD_VERSION="10.16"
 
 #======================
 # VALIDATION FUNCTIONS
@@ -83,7 +81,6 @@ show_main_menu() {
     echo -e "${WHITE}XHTTP YA CDN NODE${NC}"
     echo -e "${PURPLE}==================${NC}"
     echo
-    echo -e "${CYAN}Script version: ${WHITE}${SCRIPT_VERSION}${NC}"
     echo -e "${CYAN}Node version: ${WHITE}${NODE_VERSION}${NC}"
     echo
     echo -e "${CYAN}Please select an option:${NC}"
@@ -155,9 +152,9 @@ pause_step() {
     read -r _ || error "Input ended before the manual step was confirmed"
 }
 
-#======================
+#=================
 # INPUT FUNCTIONS
-#======================
+#=================
 
 input_cloudflare_api_key() {
     echo -ne "${CYAN}Cloudflare API Token or Global API Key: ${NC}"
@@ -720,9 +717,9 @@ setup_certificate() {
     echo -e "${GREEN}${CHECK}${NC} Certificate ready"
 }
 
-#=====================================
+#==================================
 # NODE PANEL INTEGRATION FUNCTIONS
-#=====================================
+#==================================
 
 make_panel_api_request() {
     local method="$1"
@@ -1153,7 +1150,7 @@ services:
         max-file: '3'
 
   owncloud:
-    image: owncloud/server:${OWNCLOUD_VERSION}
+    image: owncloud/server:10.16
     container_name: owncloud
     hostname: owncloud
     restart: always
@@ -1284,18 +1281,18 @@ docker_compose_up() {
     done
 }
 
-#==========================
+#==============
 # MANUAL STEPS
-#==========================
+#==============
 
 continue_by_instruction() {
     echo -e "${YELLOW}${WARNING}${NC} Complete your Yandex Cloud CDN setup manually before creating the host"
     pause_step
 }
 
-#==========================
+#=======================
 # NODE DELETE FUNCTIONS
-#==========================
+#=======================
 
 print_panel_objects() {
     if [ -n "$CDN_HOST_UUID" ]; then
