@@ -19,7 +19,7 @@ readonly WARNING="!"
 readonly INFO="*"
 readonly ARROW="→"
 
-DIR_REMNAWAVE="/usr/local/remnawave_reverse/"
+DIR_REMNAWAVE="/usr/local/remnawave/"
 
 SCRIPT_VERSION="1.0.0"
 NODE_VERSION="3.4.1"
@@ -127,12 +127,24 @@ write_shell_assignment() {
 add_cron_rule() {
     local rule="$1"
     local logged_rule="${rule} >> ${DIR_REMNAWAVE}cron_jobs.log 2>&1"
+    local legacy_rule="${rule} >> /usr/local/remnawave_reverse/cron_jobs.log 2>&1"
+    local entries
 
     if ! crontab -u root -l > /dev/null 2>&1; then
         crontab -u root -l 2>/dev/null | crontab -u root -
     fi
 
-    if ! crontab -u root -l | grep -Fxq "$logged_rule"; then
+    entries=$(crontab -u root -l) || error "Failed to read the root crontab"
+    if grep -Fxq "$legacy_rule" <<< "$entries"; then
+        awk -v old="$legacy_rule" -v new="$logged_rule" '
+            $0 == old || $0 == new {
+                if (!written) print new
+                written = 1
+                next
+            }
+            { print }
+        ' <<< "$entries" | crontab -u root -
+    elif ! grep -Fxq "$logged_rule" <<< "$entries"; then
         (crontab -u root -l 2>/dev/null; echo "$logged_rule") | crontab -u root -
     fi
 }
