@@ -1676,9 +1676,6 @@ finish_cdn_setup() {
     echo -e "${CYAN}Xray JSON template:${NC}"
     echo -e "${WHITE}• Select the template for the CDN host in the panel manually${NC}"
     echo
-    echo -e "${CYAN}ownCloud:${NC}"
-    echo -e "${WHITE}• Admin account is created, credentials are in /opt/remnanode/.env-owncloud${NC}"
-    echo
 }
 
 #==================
