@@ -157,12 +157,12 @@ pause_step() {
 #=================
 
 input_cloudflare_api_key() {
-    echo -ne "${CYAN}Cloudflare API Token or Global API Key: ${NC}"
+    echo -ne "${CYAN}Cloudflare Global API Key: ${NC}"
     read -r CLOUDFLARE_API_KEY || error "Input ended"
     while [[ -z "$CLOUDFLARE_API_KEY" ]]; do
-        echo -e "${RED}${CROSS}${NC} Cloudflare API credential cannot be empty!"
+        echo -e "${RED}${CROSS}${NC} Cloudflare Global API Key cannot be empty!"
         echo
-        echo -ne "${CYAN}Cloudflare API Token or Global API Key: ${NC}"
+        echo -ne "${CYAN}Cloudflare Global API Key: ${NC}"
         read -r CLOUDFLARE_API_KEY || error "Input ended"
     done
 }
@@ -181,23 +181,13 @@ input_cloudflare_email() {
 input_node_selfsteal_domain() {
     echo -ne "${CYAN}Node self-steal domain (e.g., example.com): ${NC}"
     read -r SELFSTEAL_DOMAIN || error "Input ended"
-    while [[ -z "$SELFSTEAL_DOMAIN" ]] || ! validate_domain "$SELFSTEAL_DOMAIN"; do
+    while ! validate_domain "$SELFSTEAL_DOMAIN" || ! validate_domain "cdn.$SELFSTEAL_DOMAIN"; do
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         echo -ne "${CYAN}Node self-steal domain (e.g., example.com): ${NC}"
         read -r SELFSTEAL_DOMAIN || error "Input ended"
     done
-}
-
-input_cdn_domain() {
-    echo -ne "${CYAN}CDN domain (e.g., cdn.example.com): ${NC}"
-    read -r CDN_DOMAIN || error "Input ended"
-    while [[ -z "$CDN_DOMAIN" ]] || ! validate_domain "$CDN_DOMAIN"; do
-        echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
-        echo
-        echo -ne "${CYAN}CDN domain (e.g., cdn.example.com): ${NC}"
-        read -r CDN_DOMAIN || error "Input ended"
-    done
+    CDN_DOMAIN="cdn.$SELFSTEAL_DOMAIN"
 }
 
 input_cdn_ip() {
@@ -244,17 +234,6 @@ input_node_api_token() {
         echo -ne "${CYAN}API token (e.g., eyJhbGciOi...): ${NC}"
         read -r PANEL_NODE_TOKEN || error "Input ended"
         PANEL_NODE_TOKEN=$(printf '%s' "$PANEL_NODE_TOKEN" | tr -d '[:space:]')
-    done
-}
-
-input_node_name() {
-    echo -ne "${CYAN}Node name (e.g., DE-CDN, NL-CDN, FI-CDN): ${NC}"
-    read -r NODE_NAME || error "Input ended"
-    while [ "${#NODE_NAME}" -lt 3 ] || [ "${#NODE_NAME}" -gt 30 ]; do
-        echo -e "${RED}${CROSS}${NC} Node name must be 3 to 30 characters long!"
-        echo
-        echo -ne "${CYAN}Node name: ${NC}"
-        read -r NODE_NAME || error "Input ended"
     done
 }
 
@@ -633,37 +612,26 @@ check_domain() {
 check_api() {
     local attempts=3
     local attempt=1
-    local api_response auth_method
-    local headers
+    local api_response
 
     while [ $attempt -le $attempts ]; do
-        for auth_method in token key; do
-            if [ "$auth_method" = token ]; then
-                headers=(--header "Authorization: Bearer ${CLOUDFLARE_API_KEY}")
-            else
-                headers=(--header "X-Auth-Key: ${CLOUDFLARE_API_KEY}" --header "X-Auth-Email: ${CLOUDFLARE_EMAIL}")
-            fi
-            if api_response=$(curl --silent --show-error --connect-timeout 10 --max-time 30 \
-                --request GET --url https://api.cloudflare.com/client/v4/zones \
-                "${headers[@]}" --header "Content-Type: application/json"); then
-                if echo "$api_response" | jq -e '.success == true' > /dev/null 2>&1; then
-                    CLOUDFLARE_AUTH_METHOD="$auth_method"
-                    echo -e "${GRAY}  ${ARROW}${NC} Cloudflare API credentials are valid"
-                    return 0
-                fi
-            fi
-        done
+        if api_response=$(curl --silent --show-error --connect-timeout 10 --max-time 30 \
+            --request GET --url https://api.cloudflare.com/client/v4/zones \
+            --header "X-Auth-Key: ${CLOUDFLARE_API_KEY}" \
+            --header "X-Auth-Email: ${CLOUDFLARE_EMAIL}") &&
+            jq -e '.success == true' <<< "$api_response" > /dev/null 2>&1; then
+            echo -e "${GRAY}  ${ARROW}${NC} Cloudflare Global API Key and email are valid"
+            return 0
+        fi
 
-        echo -e "${RED}Invalid Cloudflare API credential or email. Attempt $attempt of $attempts.${NC}"
+        echo -e "${RED}Invalid Cloudflare Global API Key or email. Attempt $attempt of $attempts.${NC}"
         if [ $attempt -lt $attempts ]; then
-            echo -ne "${CYAN}Enter your Cloudflare API token or global API key: ${NC}"
-            read -r CLOUDFLARE_API_KEY || error "Input ended"
-            echo -ne "${CYAN}Enter your Cloudflare registered email: ${NC}"
-            read -r CLOUDFLARE_EMAIL || error "Input ended"
+            input_cloudflare_api_key
+            input_cloudflare_email
         fi
         attempt=$((attempt + 1))
     done
-    echo -e "${RED}Invalid Cloudflare API token or email after $attempts attempts.${NC}"
+    echo -e "${RED}Invalid Cloudflare Global API Key or email after $attempts attempts.${NC}"
     exit 1
 }
 
@@ -679,12 +647,8 @@ setup_certificate() {
 
         echo -e "${GRAY}  ${ARROW}${NC} Writing Cloudflare credentials"
         mkdir -p ~/.secrets/certbot > /dev/null 2>&1
-        if [ "$CLOUDFLARE_AUTH_METHOD" = token ]; then
-            printf 'dns_cloudflare_api_token = %s\n' "$CLOUDFLARE_API_KEY" > ~/.secrets/certbot/cloudflare.ini
-        else
-            printf 'dns_cloudflare_email = %s\ndns_cloudflare_api_key = %s\n' \
-                "$CLOUDFLARE_EMAIL" "$CLOUDFLARE_API_KEY" > ~/.secrets/certbot/cloudflare.ini
-        fi
+        printf 'dns_cloudflare_email = %s\ndns_cloudflare_api_key = %s\n' \
+            "$CLOUDFLARE_EMAIL" "$CLOUDFLARE_API_KEY" > ~/.secrets/certbot/cloudflare.ini
         chmod 600 ~/.secrets/certbot/cloudflare.ini
 
         echo -e "${GRAY}  ${ARROW}${NC} Requesting certificate for $SELFSTEAL_DOMAIN"
@@ -789,6 +753,23 @@ check_panel_prerequisites() {
         error "Internal squad 'Default-Squad' not found in panel"
     fi
     echo -e "${GREEN}${CHECK}${NC} Panel prerequisites found"
+}
+
+assign_cdn_node_name() {
+    echo -e "${CYAN}${INFO}${NC} Selecting the CDN node name..."
+    echo -e "${GRAY}  ${ARROW}${NC} Reading existing nodes from panel"
+    local response
+    response=$(make_panel_api_request GET "/api/nodes") || error "Failed to read nodes from panel"
+    if ! NODE_NAME=$(jq -er '
+        .response
+        | select(type == "array" and all(.[]; (.name | type) == "string"))
+        | map(.name | capture("^CDN-(?<number>[0-9]+)$"; "i") | .number | tonumber)
+        | (max // 0)
+        | select(. < 9007199254740991)
+        | "CDN-\(. + 1)"' <<< "$response"); then
+        error "Failed to select the next CDN node name"
+    fi
+    echo -e "${GREEN}${CHECK}${NC} Node name: ${WHITE}$NODE_NAME${NC}"
 }
 
 generate_xhttp_server_settings() {
@@ -1287,6 +1268,7 @@ docker_compose_up() {
 
 continue_by_instruction() {
     echo -e "${YELLOW}${WARNING}${NC} Complete your Yandex Cloud CDN setup manually before creating the host"
+    echo -e "${CYAN}CDN domain: ${WHITE}$CDN_DOMAIN${NC}"
     pause_step
 }
 
@@ -1589,6 +1571,14 @@ install_node() {
     check_panel_api
     echo
     check_panel_prerequisites
+    echo
+    assign_cdn_node_name
+
+    echo
+    echo -e "${GREEN}Environment variables${NC}"
+    echo -e "${GREEN}=====================${NC}"
+    echo
+    save_node_variables_to_file
 
     echo
     echo -e "${GREEN}Installing packages${NC}"
@@ -1709,18 +1699,11 @@ main() {
             input_node_panel_domain
             input_node_api_token
             input_node_selfsteal_domain
-            input_cdn_domain
             input_cdn_ip
-            input_node_name
             input_host_remark
             input_cloudflare_email
             input_cloudflare_api_key
 
-            echo
-            echo -e "${GREEN}Environment variables${NC}"
-            echo -e "${GREEN}=====================${NC}"
-            echo
-            save_node_variables_to_file
             install_node
             ;;
         setup:1|cdn:1|complete:1|deleting:1)
