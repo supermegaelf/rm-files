@@ -23,6 +23,7 @@ DIR_REMNAWAVE="/usr/local/remnawave_reverse/"
 
 SCRIPT_VERSION="1.0.0"
 NODE_VERSION="3.4.1"
+OWNCLOUD_VERSION="10.16"
 
 #======================
 # VALIDATION FUNCTIONS
@@ -240,8 +241,8 @@ input_node_api_token() {
 input_node_name() {
     echo -ne "${CYAN}Node name (e.g., DE-CDN, NL-CDN, FI-CDN): ${NC}"
     read -r NODE_NAME || error "Input ended"
-    while [[ -z "$NODE_NAME" ]]; do
-        echo -e "${RED}${CROSS}${NC} Node name cannot be empty!"
+    while [ "${#NODE_NAME}" -lt 3 ] || [ "${#NODE_NAME}" -gt 30 ]; do
+        echo -e "${RED}${CROSS}${NC} Node name must be 3 to 30 characters long!"
         echo
         echo -ne "${CYAN}Node name: ${NC}"
         read -r NODE_NAME || error "Input ended"
@@ -266,7 +267,9 @@ save_node_credentials() {
     temp_file=$(mktemp "${NODE_CREDS_FILE}.XXXXXX") || error "Failed to prepare node credentials"
     if ! (
         local name
-        for name in INSTALL_STAGE OWNCLOUD_CREATED PANEL_NODE_DOMAIN PANEL_NODE_TOKEN PANEL_IP SELFSTEAL_DOMAIN CDN_DOMAIN CDN_IP NODE_NAME HOST_REMARK CDN_HOST_UUID NODE_UUID PROFILE_UUID XHTTP_INBOUND_UUID XHTTP_INBOUND_TAG; do
+        for name in INSTALL_STAGE OWNCLOUD_CREATED HTTPS_UFW_LABEL PANEL_UFW_LABEL \
+            PANEL_NODE_DOMAIN PANEL_NODE_TOKEN PANEL_IP SELFSTEAL_DOMAIN CDN_DOMAIN CDN_IP \
+            NODE_NAME HOST_REMARK CDN_HOST_UUID NODE_UUID PROFILE_UUID XHTTP_INBOUND_UUID XHTTP_INBOUND_TAG; do
             write_shell_assignment "$name" "${!name}" || exit 1
         done
     ) > "$temp_file" || ! mv -fT "$temp_file" "$NODE_CREDS_FILE"; then
@@ -278,6 +281,8 @@ save_node_credentials() {
 load_saved_node_credentials() {
     INSTALL_STAGE=new
     OWNCLOUD_CREATED=false
+    HTTPS_UFW_LABEL=""
+    PANEL_UFW_LABEL=""
     CDN_HOST_UUID=""
     NODE_UUID=""
     PROFILE_UUID=""
@@ -328,7 +333,8 @@ move_variables_file() {
 #===============================
 
 ensure_panel_api_dependencies() {
-    if command -v curl >/dev/null 2>&1 && [ -s /etc/ssl/certs/ca-certificates.crt ]; then
+    if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 &&
+        [ -s /etc/ssl/certs/ca-certificates.crt ]; then
         return 0
     fi
 
@@ -340,8 +346,8 @@ ensure_panel_api_dependencies() {
         return 1
     fi
 
-    echo -e "${GRAY}  ${ARROW}${NC} Installing curl and CA certificates"
-    if ! apt-get install -y curl ca-certificates > /dev/null 2>&1; then
+    echo -e "${GRAY}  ${ARROW}${NC} Installing curl, jq and CA certificates"
+    if ! apt-get install -y curl jq ca-certificates > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to install panel API dependencies"
         return 1
     fi
@@ -456,21 +462,6 @@ install_system_packages() {
         return 1
     fi
 
-    echo -e "${GRAY}  ${ARROW}${NC} Configuring UFW firewall"
-    local ssh_port="${SSH_CONNECTION##* }"
-    if [ -z "$ssh_port" ]; then
-        ssh_port=$(sshd -T 2>/dev/null | awk '$1 == "port" { print $2; exit }')
-    fi
-    if ! [[ "$ssh_port" =~ ^[0-9]+$ ]] || [ "$ssh_port" -lt 1 ] || [ "$ssh_port" -gt 65535 ]; then
-        echo -e "${RED}${CROSS}${NC} Failed to determine the SSH port; firewall unchanged"
-        return 1
-    fi
-    echo -e "${GRAY}  ${ARROW}${NC} Allowing SSH on port $ssh_port"
-    if ! ufw allow "$ssh_port/tcp" comment 'SSH' > /dev/null 2>&1 || ! ufw allow 443/tcp comment 'Yandex CDN origin (nginx XHTTP)' > /dev/null 2>&1 || ! ufw --force enable > /dev/null 2>&1; then
-        echo -e "${RED}${CROSS}${NC} Failed to configure UFW"
-        return 1
-    fi
-
     echo -e "${GRAY}  ${ARROW}${NC} Configuring automatic security updates"
     echo 'Unattended-Upgrade::Mail "root";' >> /etc/apt/apt.conf.d/50unattended-upgrades
     echo unattended-upgrades unattended-upgrades/enable_auto_updates boolean true | debconf-set-selections
@@ -479,8 +470,66 @@ install_system_packages() {
         return 1
     fi
 
-    touch ${DIR_REMNAWAVE}install_packages
     echo -e "${GREEN}${CHECK}${NC} System packages configured"
+}
+
+add_node_ufw_rule() {
+    local -n saved_label="$1"
+    shift
+    local rules suffix
+    local rule="ufw allow $*"
+    rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
+    if awk -v rule="$rule" '$0 == rule || index($0, rule " comment ") == 1 { found=1 } END { exit !found }' <<< "$rules"; then
+        echo -e "${GRAY}  ${ARROW}${NC} Existing UFW rule kept: $rule"
+        return 0
+    fi
+
+    suffix=$(openssl rand -hex 8) || error "Failed to generate UFW rule label"
+    if ! ufw allow "$@" comment "XHTTP-YA-$suffix" > /dev/null 2>&1; then
+        error "Failed to add UFW rule: $rule"
+    fi
+    saved_label="XHTTP-YA-$suffix"
+    save_node_credentials
+}
+
+remove_node_ufw_rule() {
+    local label="$1"
+    shift
+    [[ "$label" =~ ^XHTTP-YA-[0-9a-f]{16}$ ]] || return 0
+
+    local rules line
+    local rule="ufw allow $*"
+    local owned=false
+    rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
+    # A single delete can affect both address families. Keep conflicting rules.
+    while IFS= read -r line; do
+        if [ "$line" = "$rule comment '$label'" ]; then
+            owned=true
+        elif [[ "$line" == "$rule" || "$line" == "$rule comment "* ]]; then
+            echo -e "${YELLOW}${WARNING}${NC} UFW rule ownership changed, keeping $rule"
+            return 0
+        fi
+    done <<< "$rules"
+    if [ "$owned" = true ]; then
+        ufw --force delete allow "$@" > /dev/null 2>&1 || error "Failed to remove UFW rule: $rule"
+    fi
+}
+
+configure_node_firewall() {
+    echo -e "${CYAN}${INFO}${NC} Configuring UFW firewall..."
+    local ssh_port="${SSH_CONNECTION##* }"
+    if [ -z "$ssh_port" ]; then
+        ssh_port=$(sshd -T 2>/dev/null | awk '$1 == "port" { print $2; exit }')
+    fi
+    if ! [[ "$ssh_port" =~ ^[0-9]{1,5}$ ]] || [ "$ssh_port" -lt 1 ] || [ "$ssh_port" -gt 65535 ]; then
+        error "Failed to determine the SSH port; firewall unchanged"
+    fi
+    echo -e "${GRAY}  ${ARROW}${NC} Allowing SSH on port $ssh_port"
+    ufw allow "$ssh_port/tcp" comment 'SSH' > /dev/null 2>&1 || error "Failed to allow SSH"
+    echo -e "${GRAY}  ${ARROW}${NC} Allowing origin HTTPS"
+    add_node_ufw_rule HTTPS_UFW_LABEL 443/tcp
+    ufw --force enable > /dev/null 2>&1 || error "Failed to enable UFW"
+    echo -e "${GREEN}${CHECK}${NC} UFW firewall configured"
 }
 
 configure_tcp_optimizations() {
@@ -514,7 +563,9 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_syncookies = 1
 fs.file-max = 1000000
 EOF
-    sysctl -p /etc/sysctl.d/99-xray.conf >/dev/null
+    if ! sysctl -p /etc/sysctl.d/99-xray.conf > /dev/null 2>&1; then
+        echo -e "${YELLOW}  ${WARNING}${NC} Some TCP optimizations are not supported on this server, skipping them"
+    fi
     echo -e "${GREEN}${CHECK}${NC} TCP optimizations configured"
 }
 
@@ -713,6 +764,24 @@ check_panel_api() {
     echo -e "${GREEN}${CHECK}${NC} Panel API reachable"
 }
 
+check_panel_prerequisites() {
+    echo -e "${CYAN}${INFO}${NC} Checking panel prerequisites..."
+
+    echo -e "${GRAY}  ${ARROW}${NC} Looking for StealConfig"
+    local response
+    response=$(make_panel_api_request GET "/api/config-profiles") || error "Failed to read config profiles from panel"
+    if ! jq -e '.response.configProfiles | any(.[]; .name == "StealConfig")' <<< "$response" > /dev/null 2>&1; then
+        error "Config profile 'StealConfig' not found in panel"
+    fi
+
+    echo -e "${GRAY}  ${ARROW}${NC} Looking for Default-Squad"
+    response=$(make_panel_api_request GET "/api/internal-squads") || error "Failed to read internal squads from panel"
+    if ! jq -e '.response.internalSquads | any(.[]; .name == "Default-Squad")' <<< "$response" > /dev/null 2>&1; then
+        error "Internal squad 'Default-Squad' not found in panel"
+    fi
+    echo -e "${GREEN}${CHECK}${NC} Panel prerequisites found"
+}
+
 generate_xhttp_server_settings() {
     jq -n --arg path "/api/v1/stream" '{
         mode: "packet-up",
@@ -832,6 +901,13 @@ activate_inbound_in_squad() {
 create_node_in_panel() {
     echo -e "${CYAN}${INFO}${NC} Creating node in panel..."
 
+    echo -e "${GRAY}  ${ARROW}${NC} Requesting node Secret Key"
+    local key_response
+    key_response=$(make_panel_api_request GET "/api/keygen")
+    if ! CERTIFICATE=$(jq -er '.response.secretKey | strings | select(length > 0)' <<< "$key_response"); then
+        error "Failed to get the node Secret Key from panel"
+    fi
+
     echo -e "${GRAY}  ${ARROW}${NC} Sending request to panel"
     local node_data
     node_data=$(jq -n \
@@ -851,7 +927,6 @@ create_node_in_panel() {
             trafficLimitBytes: 0,
             notifyPercent: 0,
             trafficResetDay: 1,
-            excludedInbounds: [],
             countryCode: "XX",
             consumptionMultiplier: 1.0
         }')
@@ -865,29 +940,6 @@ create_node_in_panel() {
     fi
     save_node_credentials
     echo -e "${GREEN}${CHECK}${NC} Node created"
-    echo
-    echo -e "${CYAN}Enter the node's Secret Key from the panel and press \"Enter\" twice:${NC}"
-    CERTIFICATE=""
-    while IFS= read -r line; do
-        if [ -z "$line" ]; then
-            if [ -n "$CERTIFICATE" ]; then
-                break
-            fi
-        else
-            CERTIFICATE="$CERTIFICATE$line"
-        fi
-    done
-
-    [ -n "$CERTIFICATE" ] || error "The node Secret Key is required"
-
-    echo -ne "${YELLOW}Are you sure the Secret Key is correct? (y/n): ${NC}"
-    read confirm
-    confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
-
-    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-        echo -e "${RED}${CROSS}${NC} Installation aborted by user"
-        exit 1
-    fi
 }
 
 create_cdn_host_in_panel() {
@@ -1089,14 +1141,16 @@ services:
         max-file: '3'
 
   owncloud:
-    image: owncloud:10
+    image: owncloud/server:${OWNCLOUD_VERSION}
     container_name: owncloud
     hostname: owncloud
     restart: always
+    env_file:
+      - /opt/remnanode/.env-owncloud
     ports:
-      - '127.0.0.1:8800:80'
+      - '127.0.0.1:8800:8080'
     volumes:
-      - /var/www/owncloud:/var/www/html
+      - /var/www/owncloud:/mnt/data
     logging:
       driver: 'json-file'
       options:
@@ -1104,20 +1158,24 @@ services:
         max-file: '5'
 EOF
 
-    echo -e "${GRAY}  ${ARROW}${NC} Configuring ownCloud domains and HTTPS"
+    echo -e "${GRAY}  ${ARROW}${NC} Configuring ownCloud domains, HTTPS and admin account"
     mkdir -p /var/www
     mkdir /var/www/owncloud || error "Cannot create a new ownCloud data directory"
     OWNCLOUD_CREATED=true
     save_node_credentials
-    mkdir /var/www/owncloud/config
-    cat > /var/www/owncloud/config/zz-remnawave-proxy.config.php <<EOF
-<?php
-\$CONFIG = array (
-    'trusted_domains' => array ('$SELFSTEAL_DOMAIN', '$CDN_DOMAIN'),
-    'overwriteprotocol' => 'https',
-);
-EOF
-    chmod 644 /var/www/owncloud/config/zz-remnawave-proxy.config.php
+    local owncloud_password
+    owncloud_password=$(openssl rand -hex 16) || error "Failed to generate the ownCloud admin password"
+    (
+        umask 077
+        cat > .env-owncloud <<EOL
+OWNCLOUD_DOMAIN=$SELFSTEAL_DOMAIN
+OWNCLOUD_TRUSTED_DOMAINS=$SELFSTEAL_DOMAIN,$CDN_DOMAIN
+OWNCLOUD_OVERWRITE_PROTOCOL=https
+OWNCLOUD_ADMIN_USERNAME=admin
+OWNCLOUD_ADMIN_PASSWORD=$owncloud_password
+EOL
+    ) || error "Failed to write .env-owncloud"
+    chmod 600 .env-owncloud
 
     echo -e "${GREEN}${CHECK}${NC} Node configuration written"
 }
@@ -1126,11 +1184,9 @@ start_cdn_services() {
     echo -e "${CYAN}${INFO}${NC} Starting node services..."
 
     echo -e "${GRAY}  ${ARROW}${NC} Allowing panel IP to node port"
-    ufw allow from "$PANEL_IP" to any port 2222 > /dev/null 2>&1
-    ufw reload > /dev/null 2>&1
+    add_node_ufw_rule PANEL_UFW_LABEL from "$PANEL_IP" to any port 2222
 
     echo -e "${GRAY}  ${ARROW}${NC} Launching containers"
-    sleep 3
     cd /opt/remnanode || error "Failed to enter node directory"
     if ! docker_compose_up; then
         echo -e "${RED}${CROSS}${NC} Failed to start Docker containers:"
@@ -1162,7 +1218,7 @@ start_cdn_services() {
     echo
 
     echo -e "${CYAN}${INFO}${NC} Checking local origin HTTPS..."
-    local max_attempts=5
+    local max_attempts=10
     local attempt=1
     local delay=15
     local http_code
@@ -1229,6 +1285,23 @@ continue_by_instruction() {
 # NODE DELETE FUNCTIONS
 #==========================
 
+print_panel_objects() {
+    if [ -n "$CDN_HOST_UUID" ]; then
+        echo -e "${GRAY}  ${ARROW}${NC} Host: $CDN_HOST_UUID"
+    fi
+    if [ -n "$NODE_UUID" ]; then
+        echo -e "${GRAY}  ${ARROW}${NC} Node: $NODE_UUID"
+    fi
+    if [ -n "$PROFILE_UUID" ]; then
+        echo -e "${GRAY}  ${ARROW}${NC} Config profile: $PROFILE_UUID"
+    fi
+}
+
+keep_panel_object() {
+    echo -e "${YELLOW}${WARNING}${NC} $1"
+    PANEL_OBJECTS_KEPT=true
+}
+
 delete_node_host_from_panel() {
     echo -e "${CYAN}${INFO}${NC} Removing host from panel..."
 
@@ -1246,33 +1319,59 @@ delete_node_host_from_panel() {
         if ! jq -e --arg uuid "$CDN_HOST_UUID" --arg profile "$PROFILE_UUID" --arg inbound "$XHTTP_INBOUND_UUID" \
             '.response | .uuid == $uuid and .inbound.configProfileUuid == $profile and
                 .inbound.configProfileInboundUuid == $inbound' <<< "$response" > /dev/null 2>&1; then
-            error "Saved CDN host binding has changed, keeping it"
+            keep_panel_object "Saved CDN host binding has changed, keeping host $CDN_HOST_UUID in panel"
+            return 0
         fi
         make_panel_api_request DELETE "/api/hosts/$CDN_HOST_UUID" "" A046 > /dev/null
     fi
     echo -e "${GREEN}${CHECK}${NC} Host absent from panel"
 }
 
-delete_node_from_panel() {
-    echo -e "${CYAN}${INFO}${NC} Deleting node from panel..."
-
+check_node_for_deletion() {
+    NODE_PRESENT=false
     if [ -z "$NODE_UUID" ]; then
-        echo -e "${GRAY}  ${ARROW}${NC} No recorded node UUID, skipping"
-        echo -e "${GREEN}${CHECK}${NC} Node step skipped"
+        if [[ "$INSTALL_STAGE" == cdn || "$INSTALL_STAGE" == complete || -n "$CDN_HOST_UUID" ]]; then
+            error "Saved node UUID is missing, refusing deletion"
+        fi
         return 0
     fi
-    validate_uuid "$NODE_UUID" || error "Saved node UUID is invalid"
+    if ! validate_uuid "$NODE_UUID" || ! validate_uuid "$PROFILE_UUID" || ! validate_uuid "$XHTTP_INBOUND_UUID"; then
+        error "Saved node, profile or inbound UUID is invalid, refusing deletion"
+    fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Checking the saved node binding"
     local response
     response=$(make_panel_api_request GET "/api/nodes/$NODE_UUID" "" A011)
-    if [ -n "$response" ]; then
-        if ! jq -e --arg uuid "$NODE_UUID" --arg profile "$PROFILE_UUID" --arg inbound "$XHTTP_INBOUND_UUID" \
-            '.response | .uuid == $uuid and .configProfile.activeConfigProfileUuid == $profile and
-                [.configProfile.activeInbounds[].uuid] == [$inbound]' <<< "$response" > /dev/null 2>&1; then
-            error "Saved node binding has changed, keeping it"
-        fi
+    [ -n "$response" ] || return 0
+    if ! jq -e --arg uuid "$NODE_UUID" --arg profile "$PROFILE_UUID" --arg inbound "$XHTTP_INBOUND_UUID" \
+        '.response | .uuid == $uuid and .configProfile.activeConfigProfileUuid == $profile and
+            [.configProfile.activeInbounds[].uuid] == [$inbound]' <<< "$response" > /dev/null 2>&1; then
+        error "Node profile or active inbounds have changed. Resolve the binding in the panel before deleting this node"
+    fi
+    NODE_PRESENT=true
+}
+
+delete_node_from_panel() {
+    echo -e "${CYAN}${INFO}${NC} Deleting node from panel..."
+
+    # Recheck after host removal in case the panel binding changed.
+    check_node_for_deletion
+    if [ "$NODE_PRESENT" = true ]; then
         make_panel_api_request DELETE "/api/nodes/$NODE_UUID" "" A011 > /dev/null
+
+        # The panel removes the node in the background; the profile check below needs it gone.
+        echo -e "${GRAY}  ${ARROW}${NC} Waiting for the panel to remove the node"
+        local attempt
+        for ((attempt=1; attempt<=15; attempt++)); do
+            response=$(make_panel_api_request GET "/api/nodes/$NODE_UUID" "" A011)
+            if [ -z "$response" ]; then
+                break
+            fi
+            sleep 2
+        done
+        if [ -n "$response" ]; then
+            error "Panel has not removed the node yet. Run Delete Node again"
+        fi
     fi
     echo -e "${GREEN}${CHECK}${NC} Node absent from panel"
 }
@@ -1286,7 +1385,8 @@ delete_xhttp_profile_from_panel() {
         return 0
     fi
     if ! validate_uuid "$PROFILE_UUID" || ! validate_uuid "$XHTTP_INBOUND_UUID" || [ -z "$XHTTP_INBOUND_TAG" ]; then
-        error "Saved profile or inbound identity is incomplete, keeping the profile"
+        keep_panel_object "Saved profile or inbound identity is incomplete, keeping profile $PROFILE_UUID in panel"
+        return 0
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Checking for other hosts using the profile"
@@ -1296,7 +1396,8 @@ delete_xhttp_profile_from_panel() {
         '.response | type == "array" and all(.[];
             .inbound.configProfileUuid != $profile and .inbound.configProfileInboundUuid != $inbound)' \
         <<< "$hosts_response" > /dev/null 2>&1; then
-        error "Another host uses this profile or host bindings could not be verified, keeping the profile"
+        keep_panel_object "Another host uses this profile or host bindings could not be verified, keeping profile $PROFILE_UUID in panel"
+        return 0
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Checking the saved profile and inbound"
@@ -1307,13 +1408,35 @@ delete_xhttp_profile_from_panel() {
             '.response | .uuid == $profile and .nodes == [] and
                 [.inbounds[] | {uuid, tag}] == [{uuid: $inbound, tag: $tag}] and
                 [.config.inbounds[].tag] == [$tag]' <<< "$response" > /dev/null 2>&1; then
-            error "The profile has other nodes, additional inbounds or a changed binding, keeping it"
+            keep_panel_object "The profile has other nodes, additional inbounds or a changed binding, keeping profile $PROFILE_UUID in panel"
+            return 0
         fi
 
         # Remnawave removes squad links for the deleted inbound with the profile.
         make_panel_api_request DELETE "/api/config-profiles/$PROFILE_UUID" "" A111 > /dev/null
     fi
     echo -e "${GREEN}${CHECK}${NC} XHTTP node profile absent from panel"
+}
+
+backup_owncloud_credentials() {
+    local env_file="/opt/remnanode/.env-owncloud"
+    if [ "$DELETE_OWNCLOUD" = true ] || [ "$OWNCLOUD_CREATED" != true ] || [ ! -f "$env_file" ]; then
+        return 0
+    fi
+
+    validate_domain "$SELFSTEAL_DOMAIN" || error "Invalid origin domain for the ownCloud backup"
+    local backup_dir="/root/owncloud-backup/$SELFSTEAL_DOMAIN"
+    local backup_file
+    echo
+    echo -e "${CYAN}${INFO}${NC} Saving ownCloud credentials..."
+    echo -e "${GRAY}  ${ARROW}${NC} Creating a private backup"
+    install -d -m 700 "$backup_dir" || error "Failed to create the ownCloud backup directory"
+    backup_file=$(mktemp "$backup_dir/owncloud.env.XXXXXX") || error "Failed to prepare the ownCloud backup"
+    if ! cat "$env_file" > "$backup_file" || ! cmp -s "$env_file" "$backup_file"; then
+        rm -f -- "$backup_file"
+        error "Failed to save ownCloud credentials, deletion stopped"
+    fi
+    echo -e "${GREEN}${CHECK}${NC} Credentials saved to ${WHITE}$backup_file${NC}"
 }
 
 cleanup_node_server() {
@@ -1332,6 +1455,12 @@ cleanup_node_server() {
         rm -rf /var/www/owncloud
     elif [ "$OWNCLOUD_CREATED" = true ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Keeping ownCloud data in /var/www/owncloud"
+    fi
+
+    echo -e "${GRAY}  ${ARROW}${NC} Removing recorded firewall rules"
+    remove_node_ufw_rule "$HTTPS_UFW_LABEL" 443/tcp
+    if validate_ip "$PANEL_IP"; then
+        remove_node_ufw_rule "$PANEL_UFW_LABEL" from "$PANEL_IP" to any port 2222
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Removing node directory"
@@ -1365,27 +1494,51 @@ delete_node() {
         fi
     fi
 
+    local panel_cleanup=false
+    PANEL_OBJECTS_KEPT=false
     if [ -n "$PROFILE_UUID$NODE_UUID$CDN_HOST_UUID" ]; then
         echo
         echo -e "${GREEN}Checking panel${NC}"
         echo -e "${GREEN}==============${NC}"
         echo
 
-        check_panel_api
+        if (check_panel_api); then
+            echo
+            echo -e "${CYAN}${INFO}${NC} Checking node before deletion..."
+            check_node_for_deletion
+            echo -e "${GREEN}${CHECK}${NC} Node check complete"
+            panel_cleanup=true
+        else
+            echo
+            echo -e "${YELLOW}${WARNING}${NC} Cannot verify active inbounds. Local cleanup will stop all services on this node."
+            echo -e "${YELLOW}${WARNING}${NC} Panel objects cannot be removed now. Remove them in the panel manually:"
+            print_panel_objects
+            echo
+            echo -ne "${YELLOW}Clean up this server only? (y/n): ${NC}"
+            read -r confirm || error "Input ended"
+            if [[ "$confirm" != y && "$confirm" != Y ]]; then
+                echo -e "${YELLOW}${WARNING}${NC} Deletion cancelled"
+                echo
+                exit 0
+            fi
+        fi
     fi
+    backup_owncloud_credentials
     INSTALL_STAGE=deleting
     save_node_credentials
 
-    echo
-    echo -e "${GREEN}Removing from panel${NC}"
-    echo -e "${GREEN}===================${NC}"
-    echo
+    if [ "$panel_cleanup" = true ]; then
+        echo
+        echo -e "${GREEN}Removing from panel${NC}"
+        echo -e "${GREEN}===================${NC}"
+        echo
 
-    delete_node_host_from_panel
-    echo
-    delete_node_from_panel
-    echo
-    delete_xhttp_profile_from_panel
+        delete_node_host_from_panel
+        echo
+        delete_node_from_panel
+        echo
+        delete_xhttp_profile_from_panel
+    fi
 
     echo
     echo -e "${GREEN}Cleaning up server${NC}"
@@ -1399,6 +1552,11 @@ delete_node() {
     echo -e "${GREEN}${CHECK}${NC} Node deletion complete"
     echo -e "${PURPLE}=========================${NC}"
     echo
+    if [ "$PANEL_OBJECTS_KEPT" = true ]; then
+        echo -e "${YELLOW}${WARNING} Action required${NC}"
+        echo -e "${WHITE}• Some panel objects were kept, review and remove them in the panel manually${NC}"
+        echo
+    fi
 }
 
 #======================
@@ -1420,6 +1578,8 @@ install_node() {
     echo
 
     check_panel_api
+    echo
+    check_panel_prerequisites
 
     echo
     echo -e "${GREEN}Installing packages${NC}"
@@ -1447,6 +1607,8 @@ install_node() {
     INSTALL_STAGE=setup
     save_node_credentials
     move_variables_file
+    echo
+    configure_node_firewall
 
     echo
     echo -e "${GREEN}Obtaining certificate${NC}"
@@ -1506,7 +1668,7 @@ finish_cdn_setup() {
     echo -e "${WHITE}• Select the template for the CDN host in the panel manually${NC}"
     echo
     echo -e "${CYAN}ownCloud:${NC}"
-    echo -e "${WHITE}• Create the admin account at https://${SELFSTEAL_DOMAIN}/${NC}"
+    echo -e "${WHITE}• Admin account is created, credentials are in /opt/remnanode/.env-owncloud${NC}"
     echo
 }
 

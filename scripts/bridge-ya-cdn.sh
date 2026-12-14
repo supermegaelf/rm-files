@@ -21,25 +21,30 @@ readonly ARROW="→"
 
 DIR_BRIDGE="/usr/local/bridge_ya_cdn/"
 NODES_FILE="${DIR_BRIDGE}nodes.conf"
+SETUP_FILE="${DIR_BRIDGE}setup"
+SYSCTL_FILE="/etc/sysctl.d/99-bridge-ya-cdn.conf"
+HAPROXY_CONFIG="/etc/haproxy/haproxy.cfg"
 
 #======================
 # VALIDATION FUNCTIONS
 #======================
 
 validate_domain() {
-    local domain=$1
-    if [[ "$domain" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]] && [[ ! "$domain" =~ [[:space:]] ]]; then
-        return 0
-    fi
-    return 1
+    local domain="$1"
+    local label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+    [ "${#domain}" -le 253 ] && [[ "$domain" =~ ^($label\.)+[a-zA-Z]{2,63}$ ]]
 }
 
 validate_ip() {
     local ip=$1
-    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        return 0
-    fi
-    return 1
+    local octet
+    local octets
+
+    [[ "$ip" =~ ^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$ ]] || return 1
+    IFS=. read -r -a octets <<< "$ip"
+    for octet in "${octets[@]}"; do
+        [ "$octet" -le 255 ] || return 1
+    done
 }
 
 #========================
@@ -55,6 +60,13 @@ log_entry() {
     mkdir -p ${DIR_BRIDGE}
     LOGFILE="${DIR_BRIDGE}rm-bridge-ya-cdn-setup.log"
     exec > >(tee -a "$LOGFILE") 2>&1
+}
+
+check_os() {
+    if ! grep -Fxq 'ID=ubuntu' /etc/os-release ||
+        ! grep -Eq '^VERSION_ID="?(22\.04|24\.04)"?$' /etc/os-release; then
+        error "Supported only Ubuntu 22.04/24.04"
+    fi
 }
 
 check_root() {
@@ -108,27 +120,35 @@ install_system_packages() {
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring TCP optimizations (BBR)"
-    if ! grep -qE '^\s*net\.core\.default_qdisc\s*=\s*fq' /etc/sysctl.conf; then
-        echo "net.core.default_qdisc = fq" >> /etc/sysctl.conf
+    cat > "$SYSCTL_FILE" <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+net.core.somaxconn = 8192
+net.ipv4.tcp_max_syn_backlog = 8192
+EOF
+    if ! sysctl -p "$SYSCTL_FILE" > /dev/null 2>&1; then
+        echo -e "${YELLOW}  ${WARNING}${NC} Some TCP optimizations are not supported on this server, skipping them"
     fi
-    if ! grep -qE '^\s*net\.ipv4\.tcp_congestion_control\s*=\s*bbr' /etc/sysctl.conf; then
-        echo "net.ipv4.tcp_congestion_control = bbr" >> /etc/sysctl.conf
-    fi
-    if ! grep -qE '^\s*net\.core\.somaxconn\s*=' /etc/sysctl.conf; then
-        echo "net.core.somaxconn = 8192" >> /etc/sysctl.conf
-    fi
-    if ! grep -qE '^\s*net\.ipv4\.tcp_max_syn_backlog\s*=' /etc/sysctl.conf; then
-        echo "net.ipv4.tcp_max_syn_backlog = 8192" >> /etc/sysctl.conf
-    fi
-    sysctl -p >/dev/null
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring UFW firewall"
-    ufw allow 22/tcp comment 'SSH' > /dev/null 2>&1
-    ufw allow 443/tcp comment 'HTTPS' > /dev/null 2>&1
-    ufw --force enable > /dev/null 2>&1
+    local ssh_port="${SSH_CONNECTION##* }"
+    if [ -z "$ssh_port" ]; then
+        ssh_port=$(sshd -T 2>/dev/null | awk '$1 == "port" { print $2; exit }')
+    fi
+    if ! [[ "$ssh_port" =~ ^[0-9]{1,5}$ ]] || [ "$ssh_port" -lt 1 ] || [ "$ssh_port" -gt 65535 ]; then
+        error "Failed to determine the SSH port; firewall unchanged"
+    fi
+    echo -e "${GRAY}  ${ARROW}${NC} Allowing SSH on port $ssh_port"
+    if ! ufw allow "$ssh_port/tcp" comment 'SSH' > /dev/null 2>&1 ||
+        ! ufw allow 443/tcp comment 'HTTPS' > /dev/null 2>&1 ||
+        ! ufw --force enable > /dev/null 2>&1; then
+        error "Failed to configure UFW"
+    fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring automatic security updates"
-    echo 'Unattended-Upgrade::Mail "root";' >> /etc/apt/apt.conf.d/50unattended-upgrades
+    if ! grep -Fxq 'Unattended-Upgrade::Mail "root";' /etc/apt/apt.conf.d/50unattended-upgrades 2>/dev/null; then
+        echo 'Unattended-Upgrade::Mail "root";' >> /etc/apt/apt.conf.d/50unattended-upgrades
+    fi
     echo unattended-upgrades unattended-upgrades/enable_auto_updates boolean true | debconf-set-selections
     dpkg-reconfigure -f noninteractive unattended-upgrades > /dev/null 2>&1
     systemctl restart unattended-upgrades > /dev/null 2>&1
@@ -141,10 +161,14 @@ install_system_packages() {
 #=====================
 
 show_main_menu() {
-    HAPROXY_INSTALLED=false
-    command -v haproxy > /dev/null 2>&1 && HAPROXY_INSTALLED=true
-    if [ "$HAPROXY_INSTALLED" = true ] && [ ! -s "$NODES_FILE" ]; then
-        error "HAProxy is already installed outside this Yandex CDN bridge. Use a separate server."
+    BRIDGE_STATE=new
+    if [ -f "$SETUP_FILE" ]; then
+        BRIDGE_STATE=setup
+    elif command -v haproxy > /dev/null 2>&1; then
+        if [ ! -s "$NODES_FILE" ]; then
+            error "HAProxy is already installed outside this Yandex CDN bridge. Use a separate server."
+        fi
+        BRIDGE_STATE=ready
     fi
 
     echo
@@ -154,15 +178,23 @@ show_main_menu() {
     echo
     echo -e "${CYAN}Please select an option:${NC}"
     echo
-    if [ "$HAPROXY_INSTALLED" = true ]; then
-        echo -e "${GREEN}1.${NC} Add origin"
-        echo -e "${RED}2.${NC} Remove origin"
-        echo -e "${RED}3.${NC} Remove bridge"
-        echo -e "${YELLOW}4.${NC} Exit"
-    else
-        echo -e "${GREEN}1.${NC} Setup bridge"
-        echo -e "${YELLOW}2.${NC} Exit"
-    fi
+    case "$BRIDGE_STATE" in
+        ready)
+            echo -e "${GREEN}1.${NC} Add origin"
+            echo -e "${RED}2.${NC} Remove origin"
+            echo -e "${RED}3.${NC} Remove bridge"
+            echo -e "${YELLOW}4.${NC} Exit"
+            ;;
+        setup)
+            echo -e "${GREEN}1.${NC} Continue bridge setup"
+            echo -e "${RED}2.${NC} Remove bridge"
+            echo -e "${YELLOW}3.${NC} Exit"
+            ;;
+        *)
+            echo -e "${GREEN}1.${NC} Setup bridge"
+            echo -e "${YELLOW}2.${NC} Exit"
+            ;;
+    esac
     echo
     echo -ne "${CYAN}Enter your choice: ${NC}"
 }
@@ -180,11 +212,12 @@ input_node_domain() {
         echo -ne "${CYAN}Origin SNI/Host: ${NC}"
         read -r NODE_DOMAIN
     done
+    NODE_DOMAIN=${NODE_DOMAIN,,}
 }
 
 get_bridge_ip() {
-    BRIDGE_IP=$(curl -s https://api.ipify.org 2>/dev/null)
-    if ! validate_ip "$BRIDGE_IP"; then
+    if ! BRIDGE_IP=$(curl -fs4 --max-time 10 https://api.ipify.org 2>/dev/null) ||
+        ! validate_ip "$BRIDGE_IP"; then
         error "Failed to detect bridge server IP"
     fi
     echo -e "${CYAN}Bridge IP: ${WHITE}${BRIDGE_IP}${NC}"
@@ -206,9 +239,10 @@ input_node_ip() {
 #==================
 
 generate_haproxy_config() {
+    local nodes_file=$1
     local node_domain node_ip bridge_ip
-    {
-        cat <<'EOF'
+
+    cat <<'EOF'
 global
     log /dev/log local0
     maxconn 50000
@@ -223,31 +257,89 @@ defaults
 frontend main_front
     bind *:443
     tcp-request inspect-delay 5s
-    tcp-request content set-var(sess.ssl_sni) req.ssl_sni
     tcp-request content accept if { req_ssl_hello_type 1 }
 EOF
 
-        while IFS=: read -r node_domain node_ip bridge_ip; do
-            local backend_name
-            backend_name=$(echo "$node_domain" | sed 's/[.-]/_/g')
-            echo "    use_backend ${backend_name}_backend if { req.ssl_sni -i ${node_domain} }"
-        done < "$NODES_FILE"
+    while IFS=: read -r node_domain node_ip bridge_ip; do
+        echo "    use_backend ${node_domain} if { req.ssl_sni -i ${node_domain} }"
+    done < "$nodes_file"
 
-        while IFS=: read -r node_domain node_ip bridge_ip; do
-            local backend_name
-            backend_name=$(echo "$node_domain" | sed 's/[.-]/_/g')
-            printf '\nbackend %s_backend\n    server node %s:443\n' "$backend_name" "$node_ip"
-        done < "$NODES_FILE"
-    } > /etc/haproxy/haproxy.cfg
+    while IFS=: read -r node_domain node_ip bridge_ip; do
+        printf '\nbackend %s\n    server node %s:443\n' "$node_domain" "$node_ip"
+    done < "$nodes_file"
 }
 
-reload_haproxy() {
-    if ! haproxy -c -f /etc/haproxy/haproxy.cfg > /dev/null 2>&1; then
-        error "HAProxy configuration validation failed"
+restore_bridge_config() {
+    local backup="$1"
+    local was_active="$2"
+    local file
+    local restored=true
+
+    for file in "$HAPROXY_CONFIG" "$NODES_FILE"; do
+        if [ -f "$backup/${file##*/}" ]; then
+            cp -p -- "$backup/${file##*/}" "$file" || restored=false
+        else
+            rm -f -- "$file" || restored=false
+        fi
+    done
+    [ "$restored" = true ] || return 1
+
+    if [ "$was_active" = true ]; then
+        if systemctl is-active --quiet haproxy; then
+            systemctl reload haproxy > /dev/null 2>&1 || return 1
+        else
+            systemctl start haproxy > /dev/null 2>&1 || return 1
+        fi
+        systemctl is-active --quiet haproxy || return 1
+    elif systemctl is-active --quiet haproxy; then
+        systemctl stop haproxy > /dev/null 2>&1 || return 1
     fi
-    if ! systemctl restart haproxy > /dev/null 2>&1; then
-        error "Failed to restart HAProxy"
+}
+
+apply_nodes_file() {
+    local new_nodes="$1"
+    local action="${2:-reload}"
+    local new_config backup file
+    local was_active=false
+
+    if ! new_config=$(mktemp "${HAPROXY_CONFIG}.XXXXXX"); then
+        rm -f "$new_nodes"
+        error "Failed to prepare HAProxy configuration"
     fi
+    if ! generate_haproxy_config "$new_nodes" > "$new_config" ||
+        ! haproxy -c -f "$new_config" > /dev/null 2>&1 ||
+        ! chmod 644 "$new_config"; then
+        rm -f "$new_config" "$new_nodes"
+        error "HAProxy configuration validation failed, nothing changed"
+    fi
+    if ! backup=$(mktemp -d "${DIR_BRIDGE}rollback.XXXXXX"); then
+        rm -f "$new_config" "$new_nodes"
+        error "Failed to prepare configuration backup"
+    fi
+    for file in "$HAPROXY_CONFIG" "$NODES_FILE"; do
+        if [ -f "$file" ] && ! cp -p -- "$file" "$backup/"; then
+            rm -f "$new_config" "$new_nodes"
+            rm -rf -- "$backup"
+            error "Failed to back up $file"
+        fi
+    done
+    if systemctl is-active --quiet haproxy; then
+        was_active=true
+    elif [ "$action" = reload ]; then
+        action=start
+    fi
+
+    echo -e "${GRAY}  ${ARROW}${NC} Applying HAProxy configuration"
+    if ! mv -fT "$new_config" "$HAPROXY_CONFIG" || ! mv -fT "$new_nodes" "$NODES_FILE" ||
+        ! systemctl "$action" haproxy > /dev/null 2>&1 || ! systemctl is-active --quiet haproxy; then
+        rm -f "$new_config" "$new_nodes"
+        if ! restore_bridge_config "$backup" "$was_active"; then
+            error "Failed to restore HAProxy. Check the service and backup in $backup"
+        fi
+        rm -rf -- "$backup"
+        error "Failed to apply HAProxy configuration. Previous configuration restored"
+    fi
+    rm -rf -- "$backup"
 }
 
 #========================
@@ -269,18 +361,39 @@ print_cdn_settings() {
     echo -e "${GRAY}  ${ARROW}${NC} Keep Remnawave client Host settings unchanged"
     echo -e "${GRAY}  ${ARROW}${NC} Keep ${node_domain} DNS pointing to ${node_ip}"
     echo -e "${GRAY}  ${ARROW}${NC} Keep origin port 443 open until the CDN path is verified"
+    echo
+    echo -e "${CYAN}Once the CDN path is verified, restrict port 443 to the bridge on the origin server:${NC}"
+    echo -e "${WHITE}ufw allow from ${bridge_ip} to any port 443 proto tcp${NC}"
+    echo -e "${WHITE}ufw delete allow 443/tcp${NC}"
 }
 
 print_restore_cdn_settings() {
-    local node_domain=$1
-    local node_ip=$2
+    local node_domain="$1"
+    local node_ip="$2"
 
+    echo -e "${CYAN}If you restricted port 443 to the bridge, restore direct CDN access on $node_ip first:${NC}"
+    echo -e "${WHITE}ufw allow 443/tcp${NC}"
+    echo
     echo -e "${CYAN}In Yandex Cloud CDN, restore the direct origin for ${node_domain}:${NC}"
     echo -e "${WHITE}Origin address: ${node_ip}${NC}"
     echo -e "${WHITE}Origin protocol: HTTPS${NC}"
     echo -e "${WHITE}Origin port: 443${NC}"
     echo -e "${WHITE}Origin Host: ${node_domain}${NC}"
     echo -e "${WHITE}Origin SNI: ${node_domain}${NC}"
+    echo
+    echo -e "${GRAY}  ${ARROW}${NC} Wait for the CDN change and verify a new XHTTP connection through this direct origin"
+}
+
+confirm_removal() {
+    local confirm
+    echo
+    echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
+    read -r confirm || error "Input ended"
+    if [[ "$confirm" != y && "$confirm" != Y ]]; then
+        echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+        exit 0
+    fi
+    echo
 }
 
 #======================
@@ -295,9 +408,12 @@ install_bridge() {
     echo -e "${GREEN}===================${NC}"
     echo
 
+    touch "$SETUP_FILE"
     ensure_dns
     echo
     install_system_packages
+    echo
+    get_bridge_ip
 
     echo
     echo -e "${GREEN}Configuring bridge${NC}"
@@ -306,21 +422,12 @@ install_bridge() {
 
     echo -e "${CYAN}${INFO}${NC} Configuring HAProxy..."
 
-    echo "${NODE_DOMAIN}:${NODE_IP}:${BRIDGE_IP}" > "$NODES_FILE"
-
-    echo -e "${GRAY}  ${ARROW}${NC} Writing configuration"
-    generate_haproxy_config
-
-    echo -e "${GRAY}  ${ARROW}${NC} Validating configuration"
-    if ! haproxy -c -f /etc/haproxy/haproxy.cfg > /dev/null 2>&1; then
-        error "HAProxy configuration validation failed"
-    fi
-
-    echo -e "${GRAY}  ${ARROW}${NC} Enabling and starting HAProxy"
-    systemctl enable haproxy > /dev/null 2>&1
-    if ! systemctl restart haproxy > /dev/null 2>&1; then
-        error "Failed to start HAProxy"
-    fi
+    echo -e "${GRAY}  ${ARROW}${NC} Writing and validating configuration"
+    echo "${NODE_DOMAIN}:${NODE_IP}:${BRIDGE_IP}" > "${NODES_FILE}.new"
+    echo -e "${GRAY}  ${ARROW}${NC} Enabling HAProxy"
+    systemctl enable haproxy > /dev/null 2>&1 || error "Failed to enable HAProxy"
+    apply_nodes_file "${NODES_FILE}.new" restart
+    rm -f "$SETUP_FILE"
 
     echo -e "${GREEN}${CHECK}${NC} HAProxy configured"
 
@@ -347,20 +454,19 @@ add_node() {
 
     local escaped_domain
     escaped_domain=$(printf '%s' "$NODE_DOMAIN" | sed 's/[.[\*^$]/\\&/g')
-    if grep -q "^${escaped_domain}:" "$NODES_FILE" 2>/dev/null; then
+    if grep -qi "^${escaped_domain}:" "$NODES_FILE" 2>/dev/null; then
         error "Origin SNI ${NODE_DOMAIN} is already configured"
     fi
 
     echo
     echo -e "${CYAN}${INFO}${NC} Adding origin..."
 
-    echo "${NODE_DOMAIN}:${NODE_IP}:${BRIDGE_IP}" >> "$NODES_FILE"
-
     echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
-    generate_haproxy_config
-
-    echo -e "${GRAY}  ${ARROW}${NC} Reloading HAProxy"
-    reload_haproxy
+    if ! cp "$NODES_FILE" "${NODES_FILE}.new" ||
+        ! echo "${NODE_DOMAIN}:${NODE_IP}:${BRIDGE_IP}" >> "${NODES_FILE}.new"; then
+        error "Failed to prepare the origin list"
+    fi
+    apply_nodes_file "${NODES_FILE}.new"
 
     echo -e "${GREEN}${CHECK}${NC} Origin added"
 
@@ -389,6 +495,7 @@ remove_node() {
     echo
     local i=1
     local node_domains=()
+    local node_domain node_ip bridge_ip selection
     while IFS=: read -r node_domain node_ip bridge_ip; do
         echo -e "${WHITE}${i}.${NC} ${node_domain} → ${node_ip} (bridge IP: ${bridge_ip})"
         node_domains+=("$node_domain")
@@ -399,46 +506,45 @@ remove_node() {
     read -r selection
     echo
 
-    if ! [[ "$selection" =~ ^[0-9]+$ ]] || [ "$selection" -lt 1 ] || [ "$selection" -gt "${#node_domains[@]}" ]; then
+    if ! [[ "$selection" =~ ^[1-9][0-9]*$ ]] || [ "$selection" -gt "${#node_domains[@]}" ]; then
         error "Invalid selection"
     fi
 
     local selected_node="${node_domains[$((selection - 1))]}"
 
-    echo -e "${CYAN}${INFO}${NC} Removing origin ${selected_node}..."
-
     local escaped_domain
     escaped_domain=$(printf '%s' "$selected_node" | sed 's/[.[\*^$]/\\&/g')
 
-    local node_ip bridge_ip
-    IFS=: read -r _ node_ip bridge_ip < <(grep "^${escaped_domain}:" "$NODES_FILE")
+    IFS=: read -r _ node_ip bridge_ip < <(grep "^${escaped_domain}:" "$NODES_FILE") ||
+        error "Failed to read the selected origin"
 
-    sed -i "/^${escaped_domain}:/d" "$NODES_FILE"
+    if [ "${#node_domains[@]}" -eq 1 ]; then
+        echo -e "${YELLOW}${WARNING}${NC} ${selected_node} is the last origin. This will remove HAProxy. Restore the CDN origin before proceeding."
+    else
+        echo -e "${YELLOW}${WARNING}${NC} This will remove ${selected_node} from HAProxy"
+    fi
+    echo
+    print_restore_cdn_settings "$selected_node" "$node_ip"
+    confirm_removal
 
-    if [ ! -s "$NODES_FILE" ]; then
-        echo -e "${YELLOW}${WARNING}${NC} No origins remaining, removing bridge"
-        echo
+    if [ "${#node_domains[@]}" -eq 1 ]; then
         _remove_bridge_services
-        echo -e "${YELLOW}${WARNING} Action required${NC}"
-        print_restore_cdn_settings "$selected_node" "$node_ip"
-        echo
         return
     fi
 
-    echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
-    generate_haproxy_config
+    echo -e "${CYAN}${INFO}${NC} Removing origin ${selected_node}..."
 
-    echo -e "${GRAY}  ${ARROW}${NC} Reloading HAProxy"
-    reload_haproxy
+    echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
+    if ! sed "/^${escaped_domain}:/d" "$NODES_FILE" > "${NODES_FILE}.new"; then
+        error "Failed to prepare the origin list"
+    fi
+    apply_nodes_file "${NODES_FILE}.new"
 
     echo -e "${GREEN}${CHECK}${NC} HAProxy updated"
     echo
     echo -e "${PURPLE}=================${NC}"
     echo -e "${GREEN}${CHECK}${NC} Origin removed"
     echo -e "${PURPLE}=================${NC}"
-    echo
-    echo -e "${YELLOW}${WARNING} Action required${NC}"
-    print_restore_cdn_settings "$selected_node" "$node_ip"
     echo
 }
 
@@ -452,13 +558,16 @@ _remove_bridge_services() {
     echo
     echo -e "${CYAN}${INFO}${NC} Removing HAProxy..."
     echo -e "${GRAY}  ${ARROW}${NC} Uninstalling package"
-    apt-get purge -y haproxy > /dev/null 2>&1 || true
+    if ! apt-get purge -y haproxy > /dev/null 2>&1; then
+        error "Failed to uninstall HAProxy. Fix the package manager and run Remove bridge again"
+    fi
     echo -e "${GREEN}${CHECK}${NC} HAProxy removed"
 
     echo
     echo -e "${CYAN}${INFO}${NC} Cleaning up files..."
     echo -e "${GRAY}  ${ARROW}${NC} Removing ${DIR_BRIDGE}"
     rm -rf "${DIR_BRIDGE}"
+    rm -f "$SYSCTL_FILE"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
 
     echo
@@ -470,24 +579,21 @@ _remove_bridge_services() {
 
 remove_bridge() {
     echo
-    echo -e "${GREEN}CDN origin settings${NC}"
-    echo -e "${GREEN}===================${NC}"
-    echo
+    echo -e "${YELLOW}${WARNING}${NC} This will remove HAProxy."
+    local node_domain node_ip bridge_ip
 
-    local restore_out=""
-
-    if [ -f "$NODES_FILE" ] && [ -s "$NODES_FILE" ]; then
+    if [ -s "$NODES_FILE" ]; then
+        echo
+        echo -e "${GREEN}CDN origin settings${NC}"
+        echo -e "${GREEN}===================${NC}"
         while IFS=: read -r node_domain node_ip bridge_ip; do
-            restore_out+="$(print_restore_cdn_settings "$node_domain" "$node_ip")"$'\n\n'
-        done < "$NODES_FILE"
+            echo
+            print_restore_cdn_settings "$node_domain" "$node_ip"
+        done < "$NODES_FILE" || error "Failed to read the origin list"
     fi
 
+    confirm_removal
     _remove_bridge_services
-
-    if [ -n "$restore_out" ]; then
-        echo -e "${YELLOW}${WARNING} Action required${NC}"
-        printf '%s' "$restore_out"
-    fi
 }
 
 #==================
@@ -495,67 +601,45 @@ remove_bridge() {
 #==================
 
 main() {
-    exec < /dev/tty
-    log_entry
     check_root
+    exec 9>/run/lock/rm-bridge-ya-cdn.lock || error "Cannot open the bridge lock"
+    flock -n 9 || error "Another Yandex CDN bridge operation is running"
+    exec < /dev/tty || error "An interactive terminal is required"
+    log_entry
 
     show_main_menu
     read -r SETUP_TYPE
 
-    if [ "$HAPROXY_INSTALLED" = true ]; then
-        case $SETUP_TYPE in
-            1) add_node ;;
-            2) remove_node ;;
-            3)
-                echo
-                echo -e "${YELLOW}${WARNING}${NC} This will remove HAProxy. Restore the CDN origins before proceeding."
-                echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
-                read -r confirm
-                confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
-                if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-                    echo -e "${YELLOW}${WARNING}${NC} Cancelled"
-                    exit 0
-                fi
-                remove_bridge
-                ;;
-            4)
-                echo
-                echo -e "${YELLOW}${WARNING}${NC} Exiting..."
-                exit 0
-                ;;
-            *)
-                echo
-                echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-4."
-                exit 1
-                ;;
-        esac
-    else
-        case $SETUP_TYPE in
-            1)
-                echo
-                echo -e "${PURPLE}=============${NC}"
-                echo -e "${WHITE}Bridge Setup${NC}"
-                echo -e "${PURPLE}=============${NC}"
-                echo
+    case "$BRIDGE_STATE:$SETUP_TYPE" in
+        ready:1) add_node ;;
+        ready:2) remove_node ;;
+        ready:3|setup:2)
+            remove_bridge
+            ;;
+        new:1|setup:1)
+            check_os
+            echo
+            echo -e "${PURPLE}=============${NC}"
+            echo -e "${WHITE}Bridge Setup${NC}"
+            echo -e "${PURPLE}=============${NC}"
+            echo
 
-                input_node_domain
-                input_node_ip
-                get_bridge_ip
+            input_node_domain
+            input_node_ip
 
-                install_bridge
-                ;;
-            2)
-                echo
-                echo -e "${YELLOW}${WARNING}${NC} Exiting..."
-                exit 0
-                ;;
-            *)
-                echo
-                echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-2."
-                exit 1
-                ;;
-        esac
-    fi
+            install_bridge
+            ;;
+        ready:4|setup:3|new:2)
+            echo
+            echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+            exit 0
+            ;;
+        *)
+            echo
+            echo -e "${RED}${CROSS}${NC} Invalid option. Please select one of the displayed options."
+            exit 1
+            ;;
+    esac
 }
 
 main
