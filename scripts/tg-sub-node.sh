@@ -241,8 +241,8 @@ load_saved_node_credentials() {
         source "$NODE_CREDS_FILE"
         PANEL_NODE_URL="https://${PANEL_NODE_DOMAIN}"
     else
-        input_panel_ip
         input_node_panel_domain
+        input_panel_ip
         input_node_api_token
         save_node_credentials
     fi
@@ -1863,8 +1863,8 @@ main() {
                 echo -e "${WHITE}Node Installation${NC}"
                 echo -e "${PURPLE}==================${NC}"
                 echo
-                input_panel_ip
                 input_node_panel_domain
+                input_panel_ip
                 input_node_api_token
                 input_node_selfsteal_domain
                 input_node_name
