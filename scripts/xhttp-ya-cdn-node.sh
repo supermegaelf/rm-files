@@ -266,17 +266,6 @@ input_node_api_token() {
     done
 }
 
-input_host_remark() {
-    echo -ne "${CYAN}Host remark (e.g., 🇩🇪 Германия (CDN), 🇳🇱 Нидерланды (CDN), 🇫🇮 Финляндия (CDN)): ${NC}"
-    read -r HOST_REMARK || error "Input ended"
-    while [[ -z "$HOST_REMARK" ]]; do
-        echo -e "${RED}${CROSS}${NC} Host remark cannot be empty!"
-        echo
-        echo -ne "${CYAN}Host remark: ${NC}"
-        read -r HOST_REMARK || error "Input ended"
-    done
-}
-
 NODE_CREDS_FILE="/opt/remnanode/rm-node-config.env"
 
 save_node_credentials() {
@@ -804,6 +793,11 @@ assign_cdn_node_name() {
     NODE_NAME="CDN-$number"
     XHTTP_INBOUND_TAG="YA-$NODE_NAME"
     XHTTP_INBOUND_PORT=$((9999 + number))
+    if [ "$number" -eq 1 ]; then
+        HOST_REMARK="🇷🇺 Россия | Мобильная сеть"
+    else
+        HOST_REMARK="🇷🇺 Россия $number | Мобильная сеть"
+    fi
     echo -e "${GREEN}${CHECK}${NC} Node name: ${WHITE}$NODE_NAME${NC}"
 }
 
@@ -1349,7 +1343,7 @@ create_node_in_panel() {
             trafficLimitBytes: 0,
             notifyPercent: 0,
             trafficResetDay: 1,
-            countryCode: "XX",
+            countryCode: "RU",
             consumptionMultiplier: 1.0
         }')
 
@@ -2186,7 +2180,6 @@ main() {
             input_node_api_token
             input_node_selfsteal_domain
             input_cdn_ip
-            input_host_remark
             input_cloudflare_email
             input_cloudflare_api_key
 
