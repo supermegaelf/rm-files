@@ -2035,8 +2035,8 @@ main() {
             echo -e "${WHITE}Node Installation${NC}"
             echo -e "${PURPLE}==================${NC}"
             echo
-            input_panel_ip
             input_node_panel_domain
+            input_panel_ip
             input_node_api_token
             input_node_selfsteal_domain
             input_cdn_ip
