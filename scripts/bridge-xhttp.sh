@@ -1609,6 +1609,7 @@ setup_exit() {
     echo -e "${GREEN}${CHECK}${NC} Exit profile activated"
     echo
     print_node_command "$NODE_DOMAIN" "$NODE_IP" "$BRIDGE_IP"
+    echo
     read_input confirm "Is the node configuration applied? (y/n): " "$YELLOW"
     echo
     [[ "$confirm" = y || "$confirm" = Y ]] ||
@@ -1733,6 +1734,7 @@ restore_exit() {
     touch "$dir/removing" || error "Failed to save the node removal state"
     if [ ! -f "$dir/direct-restored" ]; then
         print_node_command "$domain" "$ip"
+        echo
         read_input confirm "Is the previous node configuration restored? (y/n): " "$YELLOW"
         echo
         if [ "$can_cancel" = true ] && [[ "$confirm" = n || "$confirm" = N ]]; then
@@ -2113,6 +2115,7 @@ main() {
                 load_credentials
                 echo
                 echo -e "${YELLOW}${WARNING}${NC} This will restore all node hosts in the panel and remove the XHTTP bridge"
+                echo
                 read_input confirm "Are you sure? (y/n): " "$YELLOW"
                 if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
                     echo
