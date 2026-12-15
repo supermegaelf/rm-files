@@ -22,6 +22,8 @@ readonly ARROW="→"
 DIR_REMNAWAVE="/usr/local/remnawave/"
 
 NODE_VERSION="3.4.1"
+CDN_PROFILE_NAME="YaCDNConfig"
+CDN_PROFILE_OWNER_TAG="XHTTP_YA_CDN_NODE"
 
 #======================
 # VALIDATION FUNCTIONS
@@ -160,6 +162,23 @@ pause_step() {
 # INPUT FUNCTIONS
 #=================
 
+read_confirmation() {
+    local variable_name="$1"
+    local prompt="$2"
+    local input_value
+    local LC_ALL=C.UTF-8
+
+    printf -v prompt '\001%b\002%s\001%b\002' "$YELLOW" "$prompt" "$NC"
+    if ! IFS= read -r -e -p "$prompt" input_value 2>&1; then
+        echo
+        error "Input ended"
+    fi
+
+    input_value="${input_value#"${input_value%%[![:space:]]*}"}"
+    input_value="${input_value%"${input_value##*[![:space:]]}"}"
+    printf -v "$variable_name" '%s' "$input_value"
+}
+
 input_cloudflare_api_key() {
     echo -ne "${CYAN}Cloudflare Global API Key: ${NC}"
     read -r CLOUDFLARE_API_KEY || error "Input ended"
@@ -261,7 +280,8 @@ save_node_credentials() {
         local name
         for name in INSTALL_STAGE OWNCLOUD_CREATED HTTPS_UFW_LABEL PANEL_UFW_LABEL \
             PANEL_NODE_DOMAIN PANEL_NODE_TOKEN PANEL_IP SELFSTEAL_DOMAIN CDN_DOMAIN CDN_IP \
-            NODE_NAME HOST_REMARK CDN_HOST_UUID NODE_UUID PROFILE_UUID XHTTP_INBOUND_UUID XHTTP_INBOUND_TAG; do
+            NODE_NAME HOST_REMARK CDN_HOST_UUID NODE_UUID PROFILE_UUID CDN_PROFILE_CREATED \
+            XHTTP_INBOUND_UUID XHTTP_INBOUND_TAG XHTTP_INBOUND_PORT; do
             write_shell_assignment "$name" "${!name}" || exit 1
         done
     ) > "$temp_file" || ! mv -fT "$temp_file" "$NODE_CREDS_FILE"; then
@@ -278,8 +298,10 @@ load_saved_node_credentials() {
     CDN_HOST_UUID=""
     NODE_UUID=""
     PROFILE_UUID=""
+    CDN_PROFILE_CREATED=false
     XHTTP_INBOUND_UUID=""
     XHTTP_INBOUND_TAG=""
+    XHTTP_INBOUND_PORT=10000
 
     if [ -e /opt/remnanode ] || [ -L /opt/remnanode ]; then
         INSTALL_STAGE=unmanaged
@@ -701,9 +723,9 @@ make_panel_api_request() {
         -H "X-Remnawave-Client-Type: browser")
 
     if [ -n "$data" ]; then
-        args+=(-d "$data")
+        args+=(--data-binary @-)
     fi
-    response=$(curl "${args[@]}" -w $'\n%{http_code}' "${PANEL_NODE_URL}${path}") || return 1
+    response=$(curl "${args[@]}" -w $'\n%{http_code}' "${PANEL_NODE_URL}${path}" <<< "$data") || return 1
     status="${response##*$'\n'}"
     response="${response%$'\n'*}"
 
@@ -744,14 +766,8 @@ check_panel_api() {
 check_panel_prerequisites() {
     echo -e "${CYAN}${INFO}${NC} Checking panel prerequisites..."
 
-    echo -e "${GRAY}  ${ARROW}${NC} Looking for StealConfig"
-    local response
-    response=$(make_panel_api_request GET "/api/config-profiles") || error "Failed to read config profiles from panel"
-    if ! jq -e '.response.configProfiles | any(.[]; .name == "StealConfig")' <<< "$response" > /dev/null 2>&1; then
-        error "Config profile 'StealConfig' not found in panel"
-    fi
-
     echo -e "${GRAY}  ${ARROW}${NC} Looking for Default-Squad"
+    local response
     response=$(make_panel_api_request GET "/api/internal-squads") || error "Failed to read internal squads from panel"
     if ! jq -e '.response.internalSquads | any(.[]; .name == "Default-Squad")' <<< "$response" > /dev/null 2>&1; then
         error "Internal squad 'Default-Squad' not found in panel"
@@ -761,52 +777,284 @@ check_panel_prerequisites() {
 
 assign_cdn_node_name() {
     echo -e "${CYAN}${INFO}${NC} Selecting the CDN node name..."
-    echo -e "${GRAY}  ${ARROW}${NC} Reading existing nodes from panel"
-    local response
-    response=$(make_panel_api_request GET "/api/nodes") || error "Failed to read nodes from panel"
-    if ! NODE_NAME=$(jq -er '
-        .response
-        | select(type == "array" and all(.[]; (.name | type) == "string"))
-        | map(.name | capture("^CDN-(?<number>[0-9]+)$"; "i") | .number | tonumber)
-        | (max // 0)
-        | select(. < 9007199254740991)
-        | "CDN-\(. + 1)"' <<< "$response"); then
-        error "Failed to select the next CDN node name"
+    echo -e "${GRAY}  ${ARROW}${NC} Reading existing nodes and inbounds from panel"
+    local nodes profiles number
+    nodes=$(make_panel_api_request GET "/api/nodes") || error "Failed to read nodes from panel"
+    profiles=$(make_panel_api_request GET "/api/config-profiles") || error "Failed to read config profiles from panel"
+
+    if ! number=$(printf '%s\n' "$nodes" "$profiles" | jq -ser --arg name "$CDN_PROFILE_NAME" '
+        .[0].response as $nodes
+        | .[1].response.configProfiles as $profiles
+        | select(($nodes | type) == "array" and ($profiles | type) == "array")
+        | [$profiles[] | select(.name == $name) | .inbounds[].port] as $ports
+        | ([$nodes[].name, ($profiles[].inbounds[].tag | select(test("^YA-CDN-"; "i")) | .[3:])]
+            | map(capture("^CDN-(?<number>[0-9]+)$"; "i") | .number | tonumber)
+            | (max // 0) + 1) as $next
+        | first(range($next; 55537) | select((9999 + .) as $port | $ports | index($port) == null))
+    '); then
+        error "Failed to select a free CDN node number and inbound port"
     fi
+
+    NODE_NAME="CDN-$number"
+    XHTTP_INBOUND_TAG="YA-$NODE_NAME"
+    XHTTP_INBOUND_PORT=$((9999 + number))
     echo -e "${GREEN}${CHECK}${NC} Node name: ${WHITE}$NODE_NAME${NC}"
 }
 
-generate_xhttp_server_settings() {
-    jq -n --arg path "/api/v1/stream" '{
-        mode: "packet-up",
-        path: $path,
-        xPaddingKey: "_q",
-        uplinkDataKey: "X-Data",
-        xPaddingHeader: "X-Cache",
-        xPaddingMethod: "tokenish",
-        uplinkHTTPMethod: "GET",
-        xPaddingObfsMode: true,
-        xPaddingPlacement: "queryInHeader",
-        scMaxEachPostBytes: 65536,
-        uplinkDataPlacement: "auto",
-        serverMaxHeaderBytes: 262144
-    }'
+cdn_profile_template() {
+    cat << 'EOF'
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "dns": {
+    "servers": [
+      {
+        "address": "https://1.1.1.1/dns-query",
+        "skipFallback": false
+      },
+      {
+        "address": "https://8.8.8.8/dns-query",
+        "skipFallback": false
+      }
+    ],
+    "queryStrategy": "UseIP"
+  },
+  "inbounds": [
+    {
+      "tag": "YA-CDN-1",
+      "port": 10000,
+      "listen": "127.0.0.1",
+      "protocol": "vless",
+      "settings": {
+        "clients": [],
+        "decryption": ""
+      },
+      "sniffing": {
+        "enabled": true,
+        "routeOnly": true,
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ]
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "xhttpSettings": {
+          "mode": "packet-up",
+          "path": "/api/v1/stream",
+          "xPaddingKey": "_q",
+          "uplinkDataKey": "X-Data",
+          "xPaddingHeader": "X-Cache",
+          "xPaddingMethod": "tokenish",
+          "uplinkHTTPMethod": "GET",
+          "xPaddingObfsMode": true,
+          "xPaddingPlacement": "queryInHeader",
+          "scMaxEachPostBytes": 65536,
+          "uplinkDataPlacement": "auto",
+          "serverMaxHeaderBytes": 262144
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "DIRECT",
+      "protocol": "freedom"
+    },
+    {
+      "tag": "BLOCK",
+      "protocol": "blackhole"
+    },
+    {
+      "tag": "IPv4",
+      "protocol": "freedom",
+      "settings": {
+        "domainStrategy": "UseIPv4"
+      }
+    }
+  ],
+  "routing": {
+    "rules": [
+      {
+        "ip": [
+          "geoip:private"
+        ],
+        "type": "field",
+        "outboundTag": "BLOCK"
+      },
+      {
+        "type": "field",
+        "protocol": [
+          "bittorrent"
+        ],
+        "outboundTag": "BLOCK"
+      },
+      {
+        "type": "field",
+        "domain": [
+          "domain:ipv4-internet.yandex.net",
+          "domain:ipv6-internet.yandex.net",
+          "domain:ifconfig.me",
+          "domain:api.ipify.org",
+          "domain:checkip.amazonaws.com",
+          "domain:ip.mail.ru",
+          "domain:ip.sb",
+          "domain:ipify.org",
+          "domain:2ip.ru",
+          "domain:2ip.io",
+          "domain:iplocate.io",
+          "domain:ipapi.is",
+          "domain:beacondb.net",
+          "domain:redirector.googlevideo.com"
+        ],
+        "outboundTag": "DIRECT"
+      },
+      {
+        "type": "field",
+        "domain": [
+          "domain:adygeya.ru",
+          "domain:altai.ru",
+          "domain:amur.ru",
+          "domain:arkhangelsk.ru",
+          "domain:astrakhan.ru",
+          "domain:bashkiria.ru",
+          "domain:belgorod.ru",
+          "domain:bir.ru",
+          "domain:bryansk.ru",
+          "domain:buryatia.ru",
+          "domain:cbr.ru",
+          "domain:cbg.ru",
+          "domain:chel.ru",
+          "domain:chelyabinsk.ru",
+          "domain:chita.ru",
+          "domain:chukotka.ru",
+          "domain:crimea.ru",
+          "domain:chuvashia.ru",
+          "domain:dagestan.ru",
+          "domain:edu.ru",
+          "domain:ekburg.ru",
+          "domain:emias.info",
+          "domain:gosuslugi.ru",
+          "domain:government.ru",
+          "domain:gov.ru",
+          "domain:grozny.ru",
+          "domain:gu-st.ru",
+          "domain:i-ola.ru",
+          "domain:irk.ru",
+          "domain:irkutsk.ru",
+          "domain:ivanovo.ru",
+          "domain:izhevsk.ru",
+          "domain:jamal.ru",
+          "domain:jar.ru",
+          "domain:kalmykia.ru",
+          "domain:kaluga.ru",
+          "domain:kamchatka.ru",
+          "domain:karelia.ru",
+          "domain:kazan.ru",
+          "domain:kchr.ru",
+          "domain:kemerovo.ru",
+          "domain:khabarovsk.ru",
+          "domain:khakassia.ru",
+          "domain:khv.ru",
+          "domain:kirov.ru",
+          "domain:koenig.ru",
+          "domain:kostroma.ru",
+          "domain:krasnodar.su",
+          "domain:krasnoyarsk.ru",
+          "domain:kuban.ru",
+          "domain:kurgan.ru",
+          "domain:kursk.ru",
+          "domain:lipetsk.ru",
+          "domain:magadan.ru",
+          "domain:mari-el.ru",
+          "domain:mari.ru",
+          "domain:marine.ru",
+          "domain:max.ru",
+          "domain:mgfoms.ru",
+          "domain:mordovia.ru",
+          "domain:mosreg.ru",
+          "domain:mos.ru",
+          "domain:murmansk.ru",
+          "domain:nalchik.ru",
+          "domain:nalog.ru",
+          "domain:nn.ru",
+          "domain:novosibirsk.ru",
+          "domain:nov.ru",
+          "domain:nsk.ru",
+          "domain:nso.ru",
+          "domain:omsk.ru",
+          "domain:oneme.ru",
+          "domain:orb.ru",
+          "domain:oryol.ru",
+          "domain:penza.ru",
+          "domain:perm.ru",
+          "domain:psk",
+          "domain:psk.ru",
+          "domain:pskov.ru",
+          "domain:ptz.ru",
+          "domain:rkomi.ru",
+          "domain:rnd.ru",
+          "domain:ryazan.ru",
+          "domain:sakhalin.ru",
+          "domain:samara.ru",
+          "domain:saratov.ru",
+          "domain:sevastopol.ru",
+          "domain:sev.ru",
+          "domain:simbirsk.ru",
+          "domain:smolensk.ru",
+          "domain:spb.ru",
+          "domain:stavropol.ru",
+          "domain:stv.ru",
+          "domain:surgut.ru",
+          "domain:tambov.ru",
+          "domain:tatarstan.ru",
+          "domain:tom.ru",
+          "domain:tomsk.ru",
+          "domain:tsk.ru",
+          "domain:tsaritsyn.ru",
+          "domain:tuva.ru",
+          "domain:tula.ru",
+          "domain:tver.ru",
+          "domain:tyumen.ru",
+          "domain:udmurtia.ru",
+          "domain:udm.ru",
+          "domain:ulan-ude.ru",
+          "domain:vladimir.ru",
+          "domain:vladikavkaz.ru",
+          "domain:vladivostok.ru",
+          "domain:vl.ru",
+          "domain:vlg.ru",
+          "domain:volgograd.ru",
+          "domain:vologda.ru",
+          "domain:voronezh.ru",
+          "domain:vrn.ru",
+          "domain:vyatka.ru",
+          "domain:yakutia.ru",
+          "domain:yamal.ru",
+          "domain:yaroslavl.ru",
+          "domain:yuzhno-sakhalinsk.ru",
+          "domain:xn--80acgfbsl1azdqr.xn--p1ai"
+        ],
+        "outboundTag": "BLOCK"
+      },
+      {
+        "type": "field",
+        "domain": [
+          "geosite:category-ads-all"
+        ],
+        "outboundTag": "BLOCK"
+      }
+    ],
+    "domainStrategy": "IPIfNonMatch"
+  }
+}
+EOF
 }
 
 create_xhttp_profile() {
-    echo -e "${CYAN}${INFO}${NC} Creating XHTTP node profile..."
-
-    echo -e "${GRAY}  ${ARROW}${NC} Reading routing and outbounds from StealConfig"
-    local profiles_response template_uuid full_profile config
-    profiles_response=$(make_panel_api_request GET "/api/config-profiles")
-    if ! template_uuid=$(jq -er '.response.configProfiles[] | select(.name == "StealConfig") | .uuid' <<< "$profiles_response") ||
-        ! validate_uuid "$template_uuid"; then
-        error "Config profile 'StealConfig' not found in panel"
-    fi
-    full_profile=$(make_panel_api_request GET "/api/config-profiles/$template_uuid")
-    if ! config=$(jq -ce '.response.config | select(type == "object" and (.outbounds | type == "array")) | del(.inbounds)' <<< "$full_profile"); then
-        error "Failed to read config of profile 'StealConfig'"
-    fi
+    echo -e "${CYAN}${INFO}${NC} Adding XHTTP inbound to $CDN_PROFILE_NAME..."
 
     echo -e "${GRAY}  ${ARROW}${NC} Generating x25519 key"
     local key_response private_key
@@ -815,41 +1063,75 @@ create_xhttp_profile() {
         error "Failed to generate XHTTP key"
     fi
 
-    local node_label origin_hash profile_name xhttp_settings profile_data
-    node_label=$(printf '%s' "$NODE_NAME" | LC_ALL=C tr -c 'a-zA-Z0-9_-' '-')
-    origin_hash=$(printf '%s' "${SELFSTEAL_DOMAIN,,}" | sha256sum)
-    profile_name="XHTTP-YA-${node_label:0:12}-${origin_hash:0:8}"
-    XHTTP_INBOUND_TAG="$profile_name"
-    xhttp_settings=$(generate_xhttp_server_settings)
-    profile_data=$(jq -cn \
-        --arg name "$profile_name" \
+    local template inbound
+    template=$(cdn_profile_template)
+    # Generate VLESS decryption for each inbound. The template value is empty.
+    inbound=$(jq -ce --arg tag "$XHTTP_INBOUND_TAG" --argjson port "$XHTTP_INBOUND_PORT" \
         --arg dec "mlkem768x25519plus.native.600s.$private_key" \
-        --argjson xhttp_settings "$xhttp_settings" \
-        --argjson config "$config" \
-        '{
-            name: $name,
-            config: ($config | .inbounds = [{
-                tag: $name,
-                port: 10000,
-                listen: "127.0.0.1",
-                protocol: "vless",
-                settings: { clients: [], decryption: $dec },
-                sniffing: { enabled: true, routeOnly: true, destOverride: ["http", "tls", "quic"] },
-                streamSettings: { network: "xhttp", xhttpSettings: $xhttp_settings }
-            }])
-        }')
+        '.inbounds[0] | .tag = $tag | .port = $port | .settings.decryption = $dec' <<< "$template")
+
+    echo -e "${GRAY}  ${ARROW}${NC} Looking for $CDN_PROFILE_NAME"
+    local profiles profile_uuid profile profile_data method
+    profiles=$(make_panel_api_request GET "/api/config-profiles") || error "Failed to read config profiles from panel"
+    if ! profile_uuid=$(jq -er --arg name "$CDN_PROFILE_NAME" --arg tag "$XHTTP_INBOUND_TAG" '
+        .response.configProfiles
+        | select(type == "array" and all(.[]; all(.inbounds[]; .tag != $tag)))
+        | map(select(.name == $name))
+        | if length == 0 then "" else .[0].uuid | strings | select(length > 0) end
+    ' <<< "$profiles"); then
+        error "Could not verify the profile or inbound tag $XHTTP_INBOUND_TAG is already in use"
+    fi
+
+    local existing_inbounds='[]'
+    if [ -n "$profile_uuid" ]; then
+        validate_uuid "$profile_uuid" || error "Invalid $CDN_PROFILE_NAME UUID"
+        # The panel replaces the entire config. Read it immediately before the update.
+        profile=$(make_panel_api_request GET "/api/config-profiles/$profile_uuid") || error "Failed to read $CDN_PROFILE_NAME"
+        if ! profile_data=$(jq -ce --arg name "$CDN_PROFILE_NAME" --arg uuid "$profile_uuid" --argjson inbound "$inbound" '
+            .response | select(.uuid == $uuid and .name == $name and (.config.inbounds | type == "array"))
+            | select(all(.config.inbounds[]; .tag != $inbound.tag and .port != $inbound.port))
+            | {uuid, config: (.config | .inbounds += [$inbound])}
+        ' <<< "$profile"); then
+            error "Could not verify $CDN_PROFILE_NAME or the inbound tag or port is already in use"
+        fi
+        existing_inbounds=$(jq -ce '.response.inbounds | arrays | map({uuid, tag})' <<< "$profile")
+        method=PATCH
+    else
+        profile_data=$(jq -ce --arg name "$CDN_PROFILE_NAME" --argjson inbound "$inbound" \
+            '{name: $name, config: (.inbounds = [$inbound])}' <<< "$template")
+        method=POST
+    fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Sending request to panel"
     local response
-    response=$(make_panel_api_request POST "/api/config-profiles" "$profile_data")
+    response=$(make_panel_api_request "$method" "/api/config-profiles" "$profile_data")
     PROFILE_UUID=$(jq -r '.response.uuid // empty' <<< "$response")
-    XHTTP_INBOUND_UUID=$(jq -r --arg tag "$XHTTP_INBOUND_TAG" \
-        '.response.inbounds[] | select(.tag == $tag) | .uuid' <<< "$response")
-    if ! validate_uuid "$PROFILE_UUID" || ! validate_uuid "$XHTTP_INBOUND_UUID"; then
-        error "Panel did not return the new profile and inbound UUIDs"
+    XHTTP_INBOUND_UUID=$(jq -r --arg tag "$XHTTP_INBOUND_TAG" --argjson port "$XHTTP_INBOUND_PORT" \
+        '.response.inbounds[] | select(.tag == $tag and .port == $port) | .uuid' <<< "$response")
+    if ! validate_uuid "$PROFILE_UUID" || ! validate_uuid "$XHTTP_INBOUND_UUID" ||
+        { [ -n "$profile_uuid" ] && [ "$PROFILE_UUID" != "$profile_uuid" ]; }; then
+        error "Panel did not confirm the profile and new inbound UUIDs"
+    fi
+    if [ "$method" = POST ]; then
+        CDN_PROFILE_CREATED=true
     fi
     save_node_credentials
-    echo -e "${GREEN}${CHECK}${NC} XHTTP node profile created"
+
+    if ! jq -e --argjson previous "$existing_inbounds" \
+        '$previous - [.response.inbounds[] | {uuid, tag}] == []' <<< "$response" > /dev/null; then
+        error "Panel did not preserve the previous $CDN_PROFILE_NAME inbound bindings"
+    fi
+    if [ "$method" = POST ]; then
+        profile_data=$(jq -cn --arg uuid "$PROFILE_UUID" --arg owner "$CDN_PROFILE_OWNER_TAG" \
+            '{uuid: $uuid, tags: [$owner]}')
+        response=$(make_panel_api_request PATCH "/api/config-profiles/tags" "$profile_data") ||
+            error "Failed to mark $CDN_PROFILE_NAME as managed by the installer"
+        if ! jq -e --arg uuid "$PROFILE_UUID" --arg owner "$CDN_PROFILE_OWNER_TAG" \
+            '.response.uuid == $uuid and .response.tags == [$owner]' <<< "$response" > /dev/null; then
+            error "Panel did not confirm ownership of $CDN_PROFILE_NAME"
+        fi
+    fi
+    echo -e "${GREEN}${CHECK}${NC} XHTTP inbound added to $CDN_PROFILE_NAME"
 }
 
 activate_inbound_in_squad() {
@@ -1078,7 +1360,7 @@ server {
     }
 
     location /api/v1/stream {
-        proxy_pass http://127.0.0.1:10000;
+        proxy_pass http://127.0.0.1:$XHTTP_INBOUND_PORT;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header X-Real-IP \$remote_addr;
@@ -1371,7 +1653,93 @@ delete_node_from_panel() {
     echo -e "${GREEN}${CHECK}${NC} Node absent from panel"
 }
 
+delete_shared_xhttp_inbound() {
+    echo -e "${CYAN}${INFO}${NC} Removing XHTTP inbound from $CDN_PROFILE_NAME..."
+
+    echo -e "${GRAY}  ${ARROW}${NC} Checking for other hosts and nodes using the inbound"
+    local hosts nodes
+    hosts=$(make_panel_api_request GET "/api/hosts") || error "Failed to verify host bindings"
+    nodes=$(make_panel_api_request GET "/api/nodes") || error "Failed to verify node bindings"
+    if ! jq -e --arg inbound "$XHTTP_INBOUND_UUID" '
+        .response | type == "array" and all(.[];
+            (.inbound | type == "object") and .inbound.configProfileInboundUuid != $inbound)
+    ' <<< "$hosts" > /dev/null || ! jq -e --arg inbound "$XHTTP_INBOUND_UUID" '
+        .response | type == "array" and all(.[];
+            (.configProfile.activeInbounds | type == "array") and
+            all(.configProfile.activeInbounds[]; .uuid != $inbound))
+    ' <<< "$nodes" > /dev/null; then
+        keep_panel_object "The inbound is in use or its bindings could not be verified, keeping $XHTTP_INBOUND_TAG in panel"
+        return 0
+    fi
+
+    echo -e "${GRAY}  ${ARROW}${NC} Checking the saved profile and inbound"
+    local profile
+    profile=$(make_panel_api_request GET "/api/config-profiles/$PROFILE_UUID" "" A111) ||
+        error "Failed to read $CDN_PROFILE_NAME"
+    if [ -z "$profile" ]; then
+        echo -e "${GREEN}${CHECK}${NC} XHTTP inbound absent from panel"
+        return 0
+    fi
+
+    local inbound_state
+    if ! inbound_state=$(jq -er --arg profile "$PROFILE_UUID" --arg name "$CDN_PROFILE_NAME" \
+        --arg inbound "$XHTTP_INBOUND_UUID" --arg tag "$XHTTP_INBOUND_TAG" --argjson port "$XHTTP_INBOUND_PORT" '
+        .response
+        | select(.uuid == $profile and .name == $name
+            and (.inbounds | type == "array") and (.config.inbounds | type == "array"))
+        | [.inbounds[] | select(.uuid == $inbound or .tag == $tag) | {uuid, tag, port}] as $saved
+        | [.config.inbounds[] | select(.tag == $tag) | .port] as $ports
+        | if $saved == [] and $ports == [] then "absent"
+          elif $saved == [{uuid: $inbound, tag: $tag, port: $port}] and $ports == [$port] then "owned"
+          else empty end
+    ' <<< "$profile"); then
+        keep_panel_object "Profile or inbound binding changed, keeping $XHTTP_INBOUND_TAG in panel"
+        return 0
+    fi
+    if [ "$inbound_state" = absent ]; then
+        echo -e "${GREEN}${CHECK}${NC} XHTTP inbound absent from panel"
+        return 0
+    fi
+
+    local patch_data
+    patch_data=$(jq -ce --arg tag "$XHTTP_INBOUND_TAG" \
+        '.response | {uuid, config: (.config | del(.inbounds[] | select(.tag == $tag)))}' <<< "$profile")
+    if jq -e '.config.inbounds == []' <<< "$patch_data" > /dev/null; then
+        # Remnawave requires at least one inbound per profile.
+        if ! jq -e --arg owner "$CDN_PROFILE_OWNER_TAG" --arg created "$CDN_PROFILE_CREATED" '
+            .response | .nodes == [] and (.inbounds | length == 1) and
+                ($created == "true" or (.tags | index($owner) != null))
+        ' <<< "$profile" > /dev/null || ! jq -e --arg profile "$PROFILE_UUID" '
+            all(.response[]; .inbound.configProfileUuid != $profile)
+        ' <<< "$hosts" > /dev/null; then
+            keep_panel_object "The last inbound belongs to an unmanaged or in-use profile, keeping $XHTTP_INBOUND_TAG in panel"
+            return 0
+        fi
+        echo -e "${GRAY}  ${ARROW}${NC} Removing the installer-owned profile with its last inbound"
+        make_panel_api_request DELETE "/api/config-profiles/$PROFILE_UUID" "" A111 > /dev/null
+    else
+        # The panel cascades removal of this inbound's squad links.
+        local response
+        response=$(make_panel_api_request PATCH "/api/config-profiles" "$patch_data")
+        if ! printf '%s\n' "$profile" "$response" | jq -se --arg uuid "$PROFILE_UUID" --arg inbound "$XHTTP_INBOUND_UUID" '
+            .[0].response.inbounds as $previous
+            | .[1].response | .uuid == $uuid and (.inbounds | type == "array") and
+                ([.inbounds[] | {uuid, tag}] | sort_by(.uuid)) ==
+                    ([$previous[] | select(.uuid != $inbound) | {uuid, tag}] | sort_by(.uuid))
+        ' > /dev/null; then
+            error "Panel did not confirm removal of only $XHTTP_INBOUND_TAG"
+        fi
+    fi
+    echo -e "${GREEN}${CHECK}${NC} XHTTP inbound absent from panel"
+}
+
 delete_xhttp_profile_from_panel() {
+    if [[ "$XHTTP_INBOUND_TAG" =~ ^YA-CDN-[1-9][0-9]*$ ]] &&
+        validate_uuid "$PROFILE_UUID" && validate_uuid "$XHTTP_INBOUND_UUID"; then
+        delete_shared_xhttp_inbound
+        return
+    fi
+
     echo -e "${CYAN}${INFO}${NC} Removing XHTTP node profile..."
 
     if [ -z "$PROFILE_UUID" ]; then
@@ -1400,7 +1768,7 @@ delete_xhttp_profile_from_panel() {
     response=$(make_panel_api_request GET "/api/config-profiles/$PROFILE_UUID" "" A111)
     if [ -n "$response" ]; then
         if ! jq -e --arg profile "$PROFILE_UUID" --arg inbound "$XHTTP_INBOUND_UUID" --arg tag "$XHTTP_INBOUND_TAG" \
-            '.response | .uuid == $profile and .nodes == [] and
+            '.response | .uuid == $profile and .name == $tag and .nodes == [] and
                 [.inbounds[] | {uuid, tag}] == [{uuid: $inbound, tag: $tag}] and
                 [.config.inbounds[].tag] == [$tag]' <<< "$response" > /dev/null 2>&1; then
             keep_panel_object "The profile has other nodes, additional inbounds or a changed binding, keeping profile $PROFILE_UUID in panel"
@@ -1411,27 +1779,6 @@ delete_xhttp_profile_from_panel() {
         make_panel_api_request DELETE "/api/config-profiles/$PROFILE_UUID" "" A111 > /dev/null
     fi
     echo -e "${GREEN}${CHECK}${NC} XHTTP node profile absent from panel"
-}
-
-backup_owncloud_credentials() {
-    local env_file="/opt/remnanode/.env-owncloud"
-    if [ "$DELETE_OWNCLOUD" = true ] || [ "$OWNCLOUD_CREATED" != true ] || [ ! -f "$env_file" ]; then
-        return 0
-    fi
-
-    validate_domain "$SELFSTEAL_DOMAIN" || error "Invalid origin domain for the ownCloud backup"
-    local backup_dir="/root/owncloud-backup/$SELFSTEAL_DOMAIN"
-    local backup_file
-    echo
-    echo -e "${CYAN}${INFO}${NC} Saving ownCloud credentials..."
-    echo -e "${GRAY}  ${ARROW}${NC} Creating a private backup"
-    install -d -m 700 "$backup_dir" || error "Failed to create the ownCloud backup directory"
-    backup_file=$(mktemp "$backup_dir/owncloud.env.XXXXXX") || error "Failed to prepare the ownCloud backup"
-    if ! cat "$env_file" > "$backup_file" || ! cmp -s "$env_file" "$backup_file"; then
-        rm -f -- "$backup_file"
-        error "Failed to save ownCloud credentials, deletion stopped"
-    fi
-    echo -e "${GREEN}${CHECK}${NC} Credentials saved to ${WHITE}$backup_file${NC}"
 }
 
 cleanup_node_server() {
@@ -1445,11 +1792,9 @@ cleanup_node_server() {
         fi
     fi
 
-    if [ "$DELETE_OWNCLOUD" = true ]; then
+    if [ "$OWNCLOUD_CREATED" = true ] && [ -d /var/www/owncloud ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Removing ownCloud data"
-        rm -rf /var/www/owncloud
-    elif [ "$OWNCLOUD_CREATED" = true ]; then
-        echo -e "${GRAY}  ${ARROW}${NC} Keeping ownCloud data in /var/www/owncloud"
+        rm -rf -- /var/www/owncloud
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Removing recorded firewall rules"
@@ -1470,23 +1815,16 @@ delete_node() {
     echo
     echo -e "${YELLOW}${WARNING}${NC} You are about to delete node: ${WHITE}$NODE_NAME${NC} ${GRAY}($SELFSTEAL_DOMAIN)${NC}"
     echo -e "${RED}This removes the recorded panel objects and the node configuration in /opt/remnanode.${NC}"
+    if [ "$OWNCLOUD_CREATED" = true ] && [ -d /var/www/owncloud ]; then
+        echo -e "${RED}This also permanently removes ownCloud data in /var/www/owncloud.${NC}"
+    fi
     echo
-    echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
     local confirm
-    read -r confirm || error "Input ended"
+    read_confirmation confirm "Are you sure? (y/n): "
     if [[ "$confirm" != y && "$confirm" != Y ]]; then
         echo -e "${YELLOW}${WARNING}${NC} Deletion cancelled"
         echo
         exit 0
-    fi
-
-    DELETE_OWNCLOUD=false
-    if [ "$OWNCLOUD_CREATED" = true ] && [ -d /var/www/owncloud ]; then
-        echo -ne "${YELLOW}Permanently delete ownCloud data in /var/www/owncloud? (y/n): ${NC}"
-        read -r confirm || error "Input ended"
-        if [[ "$confirm" == y || "$confirm" == Y ]]; then
-            DELETE_OWNCLOUD=true
-        fi
     fi
 
     local panel_cleanup=false
@@ -1509,8 +1847,7 @@ delete_node() {
             echo -e "${YELLOW}${WARNING}${NC} Panel objects cannot be removed now. Remove them in the panel manually:"
             print_panel_objects
             echo
-            echo -ne "${YELLOW}Clean up this server only? (y/n): ${NC}"
-            read -r confirm || error "Input ended"
+            read_confirmation confirm "Clean up this server only? (y/n): "
             if [[ "$confirm" != y && "$confirm" != Y ]]; then
                 echo -e "${YELLOW}${WARNING}${NC} Deletion cancelled"
                 echo
@@ -1518,7 +1855,6 @@ delete_node() {
             fi
         fi
     fi
-    backup_owncloud_credentials
     INSTALL_STAGE=deleting
     save_node_credentials
 
