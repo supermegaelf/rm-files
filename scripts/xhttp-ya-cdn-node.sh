@@ -2012,9 +2012,6 @@ finish_cdn_setup() {
     echo -e "${GREEN}${CHECK}${NC} Installation complete"
     echo -e "${PURPLE}========================${NC}"
     echo
-    echo -e "${CYAN}Xray JSON template:${NC}"
-    echo -e "${WHITE}• Select the template for the CDN host in the panel manually${NC}"
-    echo
 }
 
 #==================
