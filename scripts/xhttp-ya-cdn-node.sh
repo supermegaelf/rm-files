@@ -118,6 +118,12 @@ log_entry() {
     mkdir -p ${DIR_REMNAWAVE}
     LOGFILE="${DIR_REMNAWAVE}remnawave_reverse.log"
     exec > >(tee -a "$LOGFILE") 2>&1
+    LOG_TEE_PID=$!
+    # Drain terminal output before the caller's shell displays its prompt.
+    trap '
+        exec 1>&- 2>&-
+        wait "$LOG_TEE_PID" || true
+    ' EXIT
 }
 
 write_shell_assignment() {
@@ -1818,7 +1824,8 @@ delete_node() {
     local confirm
     read_confirmation confirm "Are you sure? (y/n): "
     if [[ "$confirm" != y && "$confirm" != Y ]]; then
-        echo -e "${YELLOW}${WARNING}${NC} Deletion cancelled"
+        echo
+        echo -e "${YELLOW}${WARNING}${NC} Cancelled"
         echo
         exit 0
     fi
@@ -1845,7 +1852,8 @@ delete_node() {
             echo
             read_confirmation confirm "Clean up this server only? (y/n): "
             if [[ "$confirm" != y && "$confirm" != Y ]]; then
-                echo -e "${YELLOW}${WARNING}${NC} Deletion cancelled"
+                echo
+                echo -e "${YELLOW}${WARNING}${NC} Cancelled"
                 echo
                 exit 0
             fi
@@ -1935,8 +1943,14 @@ install_node() {
     echo -e "${GREEN}======================${NC}"
     echo
 
-    if ! check_domain "$SELFSTEAL_DOMAIN" true; then
-        error "Origin domain check failed or installation aborted by user"
+    local domain_status=0
+    check_domain "$SELFSTEAL_DOMAIN" true || domain_status=$?
+    if [ "$domain_status" -eq 2 ]; then
+        echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+        echo
+        exit 1
+    elif [ "$domain_status" -ne 0 ]; then
+        error "Origin domain check failed"
     fi
     mkdir -m 700 "$APP_DIR" || error "Cannot create a new node directory"
     INSTALL_STAGE=setup
@@ -2056,7 +2070,8 @@ main() {
             ;;
         cdn:3|*:2)
             echo
-            echo -e "${YELLOW}${WARNING}${NC} Exiting installation..."
+            echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+            echo
             exit 0
             ;;
         *)
