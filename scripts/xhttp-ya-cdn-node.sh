@@ -160,7 +160,7 @@ add_cron_rule() {
 
 pause_step() {
     echo
-    echo -ne "${YELLOW}Press Enter once the step above is done in the console...${NC}"
+    echo -ne "${YELLOW}Press Enter once the step above is done...${NC}"
     read -r _ || error "Input ended before the manual step was confirmed"
 }
 
@@ -1559,8 +1559,7 @@ docker_compose_up() {
 #==============
 
 continue_by_instruction() {
-    echo -e "${YELLOW}${WARNING}${NC} Complete your Yandex Cloud CDN setup manually before creating the host"
-    echo -e "${CYAN}CDN domain: ${WHITE}$CDN_DOMAIN${NC}"
+    echo -e "${YELLOW}${WARNING}${NC} Set up Yandex Cloud CDN for ${WHITE}$CDN_DOMAIN${NC}"
     pause_step
 }
 
