@@ -1814,10 +1814,6 @@ delete_node() {
 
     echo
     echo -e "${YELLOW}${WARNING}${NC} You are about to delete node: ${WHITE}$NODE_NAME${NC} ${GRAY}($SELFSTEAL_DOMAIN)${NC}"
-    echo -e "${RED}This removes the recorded panel objects and the node configuration in /opt/remnanode.${NC}"
-    if [ "$OWNCLOUD_CREATED" = true ] && [ -d /var/www/owncloud ]; then
-        echo -e "${RED}This also permanently removes ownCloud data in /var/www/owncloud.${NC}"
-    fi
     echo
     local confirm
     read_confirmation confirm "Are you sure? (y/n): "
