@@ -162,6 +162,23 @@ pause_step() {
 # INPUT FUNCTIONS
 #=================
 
+read_confirmation() {
+    local variable_name="$1"
+    local prompt="$2"
+    local input_value
+    local LC_ALL=C.UTF-8
+
+    printf -v prompt '\001%b\002%s\001%b\002' "$YELLOW" "$prompt" "$NC"
+    if ! IFS= read -r -e -p "$prompt" input_value 2>&1; then
+        echo
+        error "Input ended"
+    fi
+
+    input_value="${input_value#"${input_value%%[![:space:]]*}"}"
+    input_value="${input_value%"${input_value##*[![:space:]]}"}"
+    printf -v "$variable_name" '%s' "$input_value"
+}
+
 input_cloudflare_api_key() {
     echo -ne "${CYAN}Cloudflare Global API Key: ${NC}"
     read -r CLOUDFLARE_API_KEY || error "Input ended"
@@ -1764,27 +1781,6 @@ delete_xhttp_profile_from_panel() {
     echo -e "${GREEN}${CHECK}${NC} XHTTP node profile absent from panel"
 }
 
-backup_owncloud_credentials() {
-    local env_file="/opt/remnanode/.env-owncloud"
-    if [ "$DELETE_OWNCLOUD" = true ] || [ "$OWNCLOUD_CREATED" != true ] || [ ! -f "$env_file" ]; then
-        return 0
-    fi
-
-    validate_domain "$SELFSTEAL_DOMAIN" || error "Invalid origin domain for the ownCloud backup"
-    local backup_dir="/root/owncloud-backup/$SELFSTEAL_DOMAIN"
-    local backup_file
-    echo
-    echo -e "${CYAN}${INFO}${NC} Saving ownCloud credentials..."
-    echo -e "${GRAY}  ${ARROW}${NC} Creating a private backup"
-    install -d -m 700 "$backup_dir" || error "Failed to create the ownCloud backup directory"
-    backup_file=$(mktemp "$backup_dir/owncloud.env.XXXXXX") || error "Failed to prepare the ownCloud backup"
-    if ! cat "$env_file" > "$backup_file" || ! cmp -s "$env_file" "$backup_file"; then
-        rm -f -- "$backup_file"
-        error "Failed to save ownCloud credentials, deletion stopped"
-    fi
-    echo -e "${GREEN}${CHECK}${NC} Credentials saved to ${WHITE}$backup_file${NC}"
-}
-
 cleanup_node_server() {
     echo -e "${CYAN}${INFO}${NC} Cleaning up server..."
 
@@ -1796,11 +1792,9 @@ cleanup_node_server() {
         fi
     fi
 
-    if [ "$DELETE_OWNCLOUD" = true ]; then
+    if [ "$OWNCLOUD_CREATED" = true ] && [ -d /var/www/owncloud ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Removing ownCloud data"
-        rm -rf /var/www/owncloud
-    elif [ "$OWNCLOUD_CREATED" = true ]; then
-        echo -e "${GRAY}  ${ARROW}${NC} Keeping ownCloud data in /var/www/owncloud"
+        rm -rf -- /var/www/owncloud
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Removing recorded firewall rules"
@@ -1821,23 +1815,16 @@ delete_node() {
     echo
     echo -e "${YELLOW}${WARNING}${NC} You are about to delete node: ${WHITE}$NODE_NAME${NC} ${GRAY}($SELFSTEAL_DOMAIN)${NC}"
     echo -e "${RED}This removes the recorded panel objects and the node configuration in /opt/remnanode.${NC}"
+    if [ "$OWNCLOUD_CREATED" = true ] && [ -d /var/www/owncloud ]; then
+        echo -e "${RED}This also permanently removes ownCloud data in /var/www/owncloud.${NC}"
+    fi
     echo
-    echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
     local confirm
-    read -r confirm || error "Input ended"
+    read_confirmation confirm "Are you sure? (y/n): "
     if [[ "$confirm" != y && "$confirm" != Y ]]; then
         echo -e "${YELLOW}${WARNING}${NC} Deletion cancelled"
         echo
         exit 0
-    fi
-
-    DELETE_OWNCLOUD=false
-    if [ "$OWNCLOUD_CREATED" = true ] && [ -d /var/www/owncloud ]; then
-        echo -ne "${YELLOW}Permanently delete ownCloud data in /var/www/owncloud? (y/n): ${NC}"
-        read -r confirm || error "Input ended"
-        if [[ "$confirm" == y || "$confirm" == Y ]]; then
-            DELETE_OWNCLOUD=true
-        fi
     fi
 
     local panel_cleanup=false
@@ -1860,8 +1847,7 @@ delete_node() {
             echo -e "${YELLOW}${WARNING}${NC} Panel objects cannot be removed now. Remove them in the panel manually:"
             print_panel_objects
             echo
-            echo -ne "${YELLOW}Clean up this server only? (y/n): ${NC}"
-            read -r confirm || error "Input ended"
+            read_confirmation confirm "Clean up this server only? (y/n): "
             if [[ "$confirm" != y && "$confirm" != Y ]]; then
                 echo -e "${YELLOW}${WARNING}${NC} Deletion cancelled"
                 echo
@@ -1869,7 +1855,6 @@ delete_node() {
             fi
         fi
     fi
-    backup_owncloud_credentials
     INSTALL_STAGE=deleting
     save_node_credentials
 
