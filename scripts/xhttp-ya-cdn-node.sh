@@ -76,6 +76,8 @@ check_root() {
 #=====================
 
 show_main_menu() {
+    local exit_option=2
+
     echo
     echo -e "${PURPLE}==================${NC}"
     echo -e "${WHITE}XHTTP YA CDN NODE${NC}"
@@ -89,17 +91,19 @@ show_main_menu() {
         new)
             echo -e "${GREEN}1.${NC} Add Node"
             ;;
-        setup|cdn|complete|deleting)
+        cdn)
+            echo -e "${GREEN}1.${NC} Continue CDN Setup"
+            echo -e "${RED}2.${NC} Delete Node"
+            exit_option=3
+            ;;
+        setup|complete|deleting)
             echo -e "${RED}1.${NC} Delete Node"
             ;;
         *)
             echo -e "${YELLOW}${WARNING}${NC} Existing node has no installation ownership record"
             ;;
     esac
-    echo -e "${YELLOW}2.${NC} Exit"
-    if [ "$INSTALL_STAGE" = cdn ]; then
-        echo -e "${GREEN}3.${NC} Continue CDN Setup"
-    fi
+    echo -e "${YELLOW}${exit_option}.${NC} Exit"
     echo
     echo -ne "${CYAN}Enter your choice: ${NC}"
 }
@@ -1706,19 +1710,19 @@ main() {
 
             install_node
             ;;
-        setup:1|cdn:1|complete:1|deleting:1)
+        cdn:2|setup:1|complete:1|deleting:1)
             echo
             echo -e "${PURPLE}==============${NC}"
             echo -e "${WHITE}Node Deletion${NC}"
             echo -e "${PURPLE}==============${NC}"
             delete_node
             ;;
-        cdn:3)
+        cdn:1)
             echo
             check_panel_api
             finish_cdn_setup
             ;;
-        *:2)
+        cdn:3|*:2)
             echo
             echo -e "${YELLOW}${WARNING}${NC} Exiting installation..."
             exit 0
