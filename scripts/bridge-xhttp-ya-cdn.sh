@@ -1477,12 +1477,6 @@ setup_exit() {
     verify_saved_host "$dir" && verify_exit_profile "$dir" ||
         error "The exit node or profile has changed since setup"
     verify_original_access "$dir" || error "The original CDN profile or user squad access has changed for $NODE_DOMAIN"
-    echo -e "${YELLOW}${WARNING}${NC} Direct CDN access will pause until the origin is switched to the bridge"
-    echo
-    read_input confirm "Switch cdn.$NODE_DOMAIN to the XHTTP bridge? (y/n): " "$YELLOW"
-    echo
-    [[ "$confirm" = y || "$confirm" = Y ]] ||
-        error "Setup paused. Run Add node to continue or Remove node to cancel"
     touch "$dir/switching" || error "Failed to save the node switch state"
     echo -e "${CYAN}${INFO}${NC} Switching node to the exit profile..."
     echo -e "${GRAY}  ${ARROW}${NC} Activating the exit profile"
