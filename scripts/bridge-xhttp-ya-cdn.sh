@@ -1493,6 +1493,7 @@ setup_exit() {
         error "The exit node or profile has changed since setup"
     verify_original_access "$dir" || error "The original CDN profile or user squad access has changed for $NODE_DOMAIN"
     echo -e "${YELLOW}${WARNING}${NC} Direct CDN access will pause until the origin is switched to the bridge"
+    echo
     read_input confirm "Switch cdn.$NODE_DOMAIN to the XHTTP bridge? (y/n): " "$YELLOW"
     echo
     [[ "$confirm" = y || "$confirm" = Y ]] ||
