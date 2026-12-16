@@ -1372,24 +1372,27 @@ confirm_cdn_origin() {
     local dir="$1"
     local origin_ip="$2"
     local domain="${dir##*/}"
-    local cdn_ip confirm origin_host="$domain"
+    local cdn_ip confirm
+    local prompt="Is the new origin active and the XHTTP connection working? (y/n): "
 
     cdn_ip=$(jq -er '.address' "$dir/host.json") || return 1
-    if [ "$origin_ip" = "$BRIDGE_IP" ]; then
-        origin_host="cdn.$domain"
-    fi
     echo -e "${YELLOW}${WARNING}${NC} Action required"
-    echo -e "${CYAN}In Yandex Cloud CDN, configure the origin for cdn.$domain:${NC}"
-    echo -e "${WHITE}Origin address: $origin_ip${NC}"
-    echo -e "${WHITE}Origin protocol: HTTPS${NC}"
-    echo -e "${WHITE}Origin port: 443${NC}"
-    echo -e "${WHITE}Origin Host: $origin_host${NC}"
-    echo -e "${WHITE}Origin SNI: $origin_host${NC}"
+    if [ "$origin_ip" = "$BRIDGE_IP" ]; then
+        echo -e "${CYAN}Set the Yandex CDN origin for cdn.$domain to the bridge IP.${NC}"
+        prompt="Does XHTTP work through the new origin? (y/n): "
+    else
+        echo -e "${CYAN}In Yandex Cloud CDN, configure the origin for cdn.$domain:${NC}"
+        echo -e "${WHITE}Origin address: $origin_ip${NC}"
+        echo -e "${WHITE}Origin protocol: HTTPS${NC}"
+        echo -e "${WHITE}Origin port: 443${NC}"
+        echo -e "${WHITE}Origin Host: $domain${NC}"
+        echo -e "${WHITE}Origin SNI: $domain${NC}"
+        echo
+        echo -e "${GRAY}  ${ARROW}${NC} Keep DNS and the CDN certificate unchanged"
+        echo -e "${GRAY}  ${ARROW}${NC} Wait for the change and test a new XHTTP connection through cdn.$domain"
+    fi
     echo
-    echo -e "${GRAY}  ${ARROW}${NC} Keep DNS and the CDN certificate unchanged"
-    echo -e "${GRAY}  ${ARROW}${NC} Wait for the change and test a new XHTTP connection through cdn.$domain"
-    echo
-    read_input confirm "Is the new origin active and the XHTTP connection working? (y/n): " "$YELLOW"
+    read_input confirm "$prompt" "$YELLOW"
     echo
     [[ "$confirm" = y || "$confirm" = Y ]] || return 1
     curl -4 --noproxy '*' -fsS --connect-timeout 5 --max-time 12 --resolve "cdn.$domain:443:$cdn_ip" \
