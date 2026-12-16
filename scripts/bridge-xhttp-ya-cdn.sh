@@ -1378,7 +1378,7 @@ confirm_cdn_origin() {
     cdn_ip=$(jq -er '.address' "$dir/host.json") || return 1
     echo -e "${YELLOW}${WARNING}${NC} Action required"
     if [ "$origin_ip" = "$BRIDGE_IP" ]; then
-        echo -e "${CYAN}Set the Yandex CDN origin for cdn.$domain to the bridge IP.${NC}"
+        echo -e "${CYAN}Change the Yandex CDN origin IP for cdn.$domain to $origin_ip${NC}"
         prompt="Does XHTTP work through the new origin? (y/n): "
     else
         echo -e "${CYAN}In Yandex Cloud CDN, configure the origin for cdn.$domain:${NC}"
