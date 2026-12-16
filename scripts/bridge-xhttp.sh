@@ -1442,6 +1442,16 @@ check_pending_node_changes() {
 setup_exit() {
     local dir="$DIR_BRIDGE/nodes/$NODE_DOMAIN"
     local operation="${1:-Preparing XHTTP bridge}"
+    local running_nginx=""
+
+    if [ -f "$DIR_BRIDGE/containers.owned" ] && [ -f /opt/remnanode/docker-compose.yml ]; then
+        running_nginx=$(cd /opt/remnanode && docker compose ps --status running --services remnawave-nginx) ||
+            error "Failed to check bridge Nginx"
+    fi
+    if [ "$running_nginx" != remnawave-nginx ]; then
+        check_bridge_https_port
+    fi
+
     echo -e "${CYAN}${INFO}${NC} ${operation}..."
     if [ ! -s "$dir/node.json" ]; then
         check_exit_https "$NODE_DOMAIN" "$NODE_IP" || error "The direct node HTTPS check failed"
