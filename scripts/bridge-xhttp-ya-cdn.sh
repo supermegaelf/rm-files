@@ -1591,21 +1591,10 @@ verify_exit_restoration() {
 
 restore_exit() {
     local dir="$1"
-    local block_title="${2:-}"
-    local full_removal="${3:-false}"
+    local full_removal="${2:-false}"
     local can_cancel=false
     local route domain ip confirm node_uuid profile_uuid inbounds bridge_inbound exit_inbound squad
-    if [ -f "$dir/removal-pending" ]; then
-        if [ -n "$block_title" ]; then
-            echo -e "${CYAN}${INFO}${NC} ${block_title}..."
-            echo -e "${GRAY}  ${ARROW}${NC} Continuing removal of the restored node"
-            if [ "$block_title" = "Restoring node in panel" ]; then
-                echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
-                echo
-            fi
-        fi
-        return 0
-    fi
+    [ ! -f "$dir/removal-pending" ] || return 0
     route=$(cat "$dir/route.json") || return 1
     domain=$(jq -er '.domain' <<< "$route") && ip=$(jq -er '.ip' <<< "$route") || return 1
     exit_inbound=$(read_state "$dir/exit-inbound") && bridge_inbound=$(read_state "$dir/bridge-inbound") || return 1
@@ -1639,6 +1628,9 @@ restore_exit() {
         profile_uuid=$(jq -er '.profile' "$dir/node.json") &&
         inbounds=$(jq -ce '.inbounds | select(type == "array" and length > 0)' "$dir/node.json") ||
         error "Failed to read the original node profile"
+
+    echo -e "${CYAN}${INFO}${NC} Restoring node in panel..."
+    echo -e "${GRAY}  ${ARROW}${NC} Restoring the original node profile"
     assign_profile "$node_uuid" "$profile_uuid" "$inbounds" ||
         error "Failed to restore the original node profile in the panel"
     wait_for_inbound "$node_uuid" "$(jq -r '.[0]' <<< "$inbounds")" ||
@@ -1646,21 +1638,14 @@ restore_exit() {
     check_exit_https "$domain" "$ip" true ||
         error "The restored node did not respond over direct HTTPS with HTTP/2"
     touch "$dir/direct-restored" || error "Failed to save the verified node restoration"
-    echo -e "${CYAN}${INFO}${NC} ${block_title:-Restoring host in panel}..."
     if [ -f "$dir/switching" ]; then
         restore_panel_host "$dir" || return 1
     fi
-    if [ "$block_title" = "Restoring node in panel" ]; then
-        echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
-    fi
+    echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
+    echo
+
     if [ -f "$dir/switching" ]; then
-        echo
         confirm_cdn_origin "$dir" "$ip" || error "Direct CDN access is unconfirmed. Restore the origin and retry removal"
-    elif [ "$block_title" = "Restoring node in panel" ]; then
-        echo
-    fi
-    if [ -z "$block_title" ]; then
-        echo -e "${GREEN}${CHECK}${NC} Host restored"
     fi
 
     if [ -n "$bridge_inbound" ]; then
@@ -1771,11 +1756,8 @@ remove_node() {
     fi
     check_pending_node_changes "$dir"
     verify_configured_bridge_hosts
-    local routes profile block_title="Updating bridge"
-    if [ "${#directories[@]}" -eq 1 ]; then
-        block_title="Restoring node in panel"
-    fi
-    restore_exit "$dir" "$block_title" || error "Node restoration did not complete"
+    local routes profile
+    restore_exit "$dir" || error "Node restoration did not complete"
     local removed_inbound hosts bridge_tag
     removed_inbound=$(read_state "$dir/bridge-inbound") || error "Failed to read the saved bridge inbound"
     if [ -n "$removed_inbound" ]; then
@@ -1789,6 +1771,7 @@ remove_node() {
         return
     fi
 
+    echo -e "${CYAN}${INFO}${NC} Updating bridge..."
     echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
     profile=$(update_bridge_profile "$routes") && activate_bridge_inbounds "$profile" &&
         write_bridge_nginx "$routes" ||
@@ -1941,10 +1924,10 @@ remove_bridge() {
             echo -e "${CYAN}${INFO}${NC} Checking node restoration..."
             echo -e "${GRAY}  ${ARROW}${NC} Reading saved state for ${dir##*/}"
             echo -e "${GREEN}${CHECK}${NC} Node already restored"
+            echo
         else
-            restore_exit "$dir" "" true || error "Node restoration did not complete. Run Remove bridge to continue"
+            restore_exit "$dir" true || error "Node restoration did not complete. Run Remove bridge to continue"
         fi
-        echo
     done
     remove_bridge_services
 }
