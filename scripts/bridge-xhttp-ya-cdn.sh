@@ -54,7 +54,6 @@ validate_ip() {
 
 error() {
     local message="$1"
-    # Inside $(...) stdout is captured, so keep the reason in the command log for the caller.
     if [ "$BASHPID" != "$$" ]; then
         printf '%s\n' "$message" >&2
         exit 1
