@@ -7,7 +7,6 @@
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
 readonly YELLOW='\033[1;33m'
-readonly BLUE='\033[0;34m'
 readonly PURPLE='\033[0;35m'
 readonly CYAN='\033[0;36m'
 readonly WHITE='\033[1;37m'
@@ -52,8 +51,9 @@ validate_ip() {
 # SYSTEM CHECK FUNCTIONS
 #========================
 
+# Errors go to stderr so they stay visible when a function's output is captured with $(...).
 error() {
-    echo -e "${RED}${CROSS}${NC} $1"
+    echo -e "${RED}${CROSS}${NC} $1" >&2
     exit 1
 }
 
@@ -135,20 +135,41 @@ generate_password() {
 log_entry() {
     mkdir -p ${DIR_REMNAWAVE}
     LOGFILE="${DIR_REMNAWAVE}remnawave_reverse.log"
+    touch "$LOGFILE"
+    chmod 600 "$LOGFILE"
     exec > >(tee -a "$LOGFILE") 2>&1
 }
 
 add_cron_rule() {
     local rule="$1"
-    local logged_rule="${rule} >> ${DIR_REMNAWAVE}cron_jobs.log 2>&1"
+    local old_rule="$2"
+    local log_suffix=" >> ${DIR_REMNAWAVE}cron_jobs.log 2>&1"
+    local current_crontab updated_crontab
 
-    if ! crontab -u root -l > /dev/null 2>&1; then
-        crontab -u root -l 2>/dev/null | crontab -u root -
+    if ! current_crontab=$(LC_ALL=C crontab -u root -l 2>&1); then
+        if [ "$current_crontab" != "no crontab for root" ]; then
+            error "Failed to read the root crontab: $current_crontab"
+        fi
+        current_crontab=""
     fi
 
-    if ! crontab -u root -l | grep -Fxq "$logged_rule"; then
-        (crontab -u root -l 2>/dev/null; echo "$logged_rule") | crontab -u root -
+    updated_crontab=$(printf '%s' "$current_crontab" | awk \
+        -v rule="$rule" -v logged_rule="$rule$log_suffix" -v old_rule="$old_rule$log_suffix" '
+        $0 == old_rule { next }
+        $0 == rule || $0 == logged_rule { found = 1 }
+        { print }
+        END { if (!found) print logged_rule }
+    ') || error "Failed to prepare the root crontab"
+
+    if [ "$updated_crontab" != "$current_crontab" ]; then
+        crontab -u root - <<< "$updated_crontab" || error "Failed to update the root crontab"
     fi
+}
+
+write_export() {
+    local value="${!1}"
+    value=${value//\'/\'\\\'\'}
+    printf "export %s='%s'\n" "$1" "$value"
 }
 
 extract_domain() {
@@ -219,18 +240,6 @@ input_cloudflare_email() {
 # NODE INPUT FUNCTIONS
 #======================
 
-input_node_selfsteal_domain() {
-    echo -ne "${CYAN}Node self-steal domain (e.g., example.com): ${NC}"
-    read SELFSTEAL_DOMAIN
-    while [[ -z "$SELFSTEAL_DOMAIN" ]] || ! validate_domain "$SELFSTEAL_DOMAIN"; do
-        echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
-        echo
-        echo -ne "${CYAN}Node self-steal domain (e.g., example.com): ${NC}"
-        read SELFSTEAL_DOMAIN
-    done
-}
-
-
 input_panel_ip() {
     echo -ne "${CYAN}Panel IP address: ${NC}"
     read PANEL_IP
@@ -268,8 +277,8 @@ input_node_api_token() {
 input_node_name() {
     echo -ne "${CYAN}Node name (e.g., NL-1, DE-1, FI-1, PL-1, RU-1): ${NC}"
     read NODE_NAME
-    while [[ -z "$NODE_NAME" ]]; do
-        echo -e "${RED}${CROSS}${NC} Node name cannot be empty!"
+    while [ "${#NODE_NAME}" -lt 3 ] || [ "${#NODE_NAME}" -gt 30 ]; do
+        echo -e "${RED}${CROSS}${NC} Node name must be 3 to 30 characters long!"
         echo
         echo -ne "${CYAN}Node name: ${NC}"
         read NODE_NAME
@@ -298,13 +307,16 @@ save_node_credentials() {
 }
 
 load_saved_node_credentials() {
+    if [ -f /opt/remnanode/remnawave-node-vars.sh ]; then
+        source /opt/remnanode/remnawave-node-vars.sh
+    fi
     if [ -f "$NODE_CREDS_FILE" ]; then
         source "$NODE_CREDS_FILE"
         PANEL_NODE_URL="https://${PANEL_NODE_DOMAIN}"
     else
         echo
-        input_node_panel_domain
         input_panel_ip
+        input_node_panel_domain
         input_node_api_token
         save_node_credentials
     fi
@@ -343,54 +355,54 @@ generate_configuration() {
 save_variables_to_file() {
     echo -e "${CYAN}${INFO}${NC} Saving configuration variables..."
     echo -e "${GRAY}  ${ARROW}${NC} Creating variables file"
-    cat > remnawave-vars.sh << EOF
-# User provided domains and credentials
-export PANEL_DOMAIN="$PANEL_DOMAIN"
-export SUB_DOMAIN="$SUB_DOMAIN"
-export SELFSTEAL_DOMAIN="$SELFSTEAL_DOMAIN"
-export CLOUDFLARE_API_KEY="$CLOUDFLARE_API_KEY"
-export CLOUDFLARE_EMAIL="$CLOUDFLARE_EMAIL"
+    (
+        umask 077
+        local name
+        {
+            echo "# User provided domains and credentials"
+            for name in PANEL_DOMAIN SUB_DOMAIN SELFSTEAL_DOMAIN CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL; do
+                write_export "$name"
+            done
+            echo
+            echo "# Auto-generated admin credentials"
+            for name in SUPERADMIN_USERNAME SUPERADMIN_PASSWORD cookies_random1 cookies_random2 METRICS_USER METRICS_PASS; do
+                write_export "$name"
+            done
+            echo
+            echo "# JWT secrets"
+            write_export APP_SECRET
+            write_export JWT_API_TOKENS_SECRET
+            echo
+            echo "# Database password"
+            write_export POSTGRES_PASSWORD
+            echo
+            echo "# Webhook secret"
+            write_export WEBHOOK_SECRET_HEADER
+        } > /root/remnawave-vars.sh
+    ) || error "Failed to save configuration variables"
 
-# Auto-generated admin credentials
-export SUPERADMIN_USERNAME="$SUPERADMIN_USERNAME"
-export SUPERADMIN_PASSWORD="$SUPERADMIN_PASSWORD"
-export cookies_random1="$cookies_random1"
-export cookies_random2="$cookies_random2"
-export METRICS_USER="$METRICS_USER"
-export METRICS_PASS="$METRICS_PASS"
-
-# JWT secrets
-export APP_SECRET="$APP_SECRET"
-export JWT_API_TOKENS_SECRET="$JWT_API_TOKENS_SECRET"
-
-# Database password
-export POSTGRES_PASSWORD="$POSTGRES_PASSWORD"
-
-# Webhook secret
-export WEBHOOK_SECRET_HEADER="$WEBHOOK_SECRET_HEADER"
-EOF
-    
     echo -e "${GRAY}  ${ARROW}${NC} Loading environment variables"
-    source remnawave-vars.sh
+    source /root/remnawave-vars.sh
     echo -e "${GREEN}${CHECK}${NC} Variables saved to remnawave-vars.sh"
 }
 
 save_node_variables_to_file() {
     echo -e "${CYAN}${INFO}${NC} Saving node configuration variables..."
     echo -e "${GRAY}  ${ARROW}${NC} Creating variables file"
-    cat > remnawave-node-vars.sh << EOF
-# User provided node configuration
-export SELFSTEAL_DOMAIN="$SELFSTEAL_DOMAIN"
-export PANEL_IP="$PANEL_IP"
-export PANEL_NODE_DOMAIN="$PANEL_NODE_DOMAIN"
-export PANEL_NODE_TOKEN="$PANEL_NODE_TOKEN"
-export PANEL_NODE_URL="https://${PANEL_NODE_DOMAIN}"
-export NODE_NAME="$NODE_NAME"
-export HOST_REMARK="$HOST_REMARK"
-EOF
+    PANEL_NODE_URL="https://${PANEL_NODE_DOMAIN}"
+    (
+        umask 077
+        local name
+        {
+            echo "# User provided node configuration"
+            for name in SELFSTEAL_DOMAIN PANEL_IP PANEL_NODE_DOMAIN PANEL_NODE_TOKEN PANEL_NODE_URL NODE_NAME HOST_REMARK; do
+                write_export "$name"
+            done
+        } > /root/remnawave-node-vars.sh
+    ) || error "Failed to save node configuration variables"
 
     echo -e "${GRAY}  ${ARROW}${NC} Loading environment variables"
-    source remnawave-node-vars.sh
+    source /root/remnawave-node-vars.sh
     echo -e "${GREEN}${CHECK}${NC} Variables saved to remnawave-node-vars.sh"
 }
 
@@ -534,14 +546,15 @@ install_system_packages() {
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring automatic security updates"
-    echo 'Unattended-Upgrade::Mail "root";' >> /etc/apt/apt.conf.d/50unattended-upgrades
+    if ! grep -Fxq 'Unattended-Upgrade::Mail "root";' /etc/apt/apt.conf.d/50unattended-upgrades 2>/dev/null; then
+        echo 'Unattended-Upgrade::Mail "root";' >> /etc/apt/apt.conf.d/50unattended-upgrades
+    fi
     echo unattended-upgrades unattended-upgrades/enable_auto_updates boolean true | debconf-set-selections
     if ! dpkg-reconfigure -f noninteractive unattended-upgrades > /dev/null 2>&1 || ! systemctl restart unattended-upgrades > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to configure unattended-upgrades"
         return 1
     fi
 
-    touch ${DIR_REMNAWAVE}install_packages
     echo -e "${GREEN}${CHECK}${NC} System packages configured"
 }
 
@@ -576,7 +589,9 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_syncookies = 1
 fs.file-max = 1000000
 EOF
-    sysctl -p /etc/sysctl.d/99-xray.conf >/dev/null
+    if ! sysctl -p /etc/sysctl.d/99-xray.conf > /dev/null 2>&1; then
+        echo -e "${YELLOW}  ${WARNING}${NC} Some TCP optimizations are not supported on this server, skipping them"
+    fi
     echo -e "${GREEN}${CHECK}${NC} TCP optimizations configured"
 }
 
@@ -620,8 +635,8 @@ check_domain() {
     fi
 
     local ip_in_cloudflare=false
-    local IFS='.'
-    read -r a b c d <<<"$domain_ip"
+    local a b c d
+    IFS=. read -r a b c d <<<"$domain_ip"
     local domain_ip_int=$(( (a << 24) + (b << 16) + (c << 8) + d ))
 
     if [ ${#cf_array[@]} -gt 0 ]; then
@@ -631,7 +646,7 @@ check_domain() {
             fi
             local network=$(echo "$cidr" | cut -d'/' -f1)
             local mask=$(echo "$cidr" | cut -d'/' -f2)
-            read -r a b c d <<<"$network"
+            IFS=. read -r a b c d <<<"$network"
             local network_int=$(( (a << 24) + (b << 16) + (c << 8) + d ))
             local mask_bits=$(( 32 - mask ))
             local range_size=$(( 1 << mask_bits ))
@@ -689,101 +704,41 @@ check_domain() {
 }
 
 is_wildcard_cert() {
-    local domain=$1
+    local domain="$1"
     local cert_path="/etc/letsencrypt/live/$domain/fullchain.pem"
 
-    if [ ! -f "$cert_path" ]; then
-        return 1
-    fi
-
-    if openssl x509 -noout -text -in "$cert_path" | grep -q "\*\.$domain"; then
-        return 0
-    else
-        return 1
-    fi
+    openssl x509 -noout -ext subjectAltName -in "$cert_path" 2>/dev/null |
+        tr -s '[:space:],' '\n' |
+        grep -Fxq "DNS:*.$domain"
 }
 
 check_certificates() {
-    local DOMAIN=$1
-    local cert_dir="/etc/letsencrypt/live"
+    local domain="$1"
+    local live_dir="/etc/letsencrypt/live/$domain"
+    local files=("cert.pem" "chain.pem" "fullchain.pem" "privkey.pem")
+    local file
 
-    if [ ! -d "$cert_dir" ]; then
-        echo -e "${GRAY}  ${ARROW}${NC} Certificate not found for $DOMAIN${NC}"
+    for file in "${files[@]}"; do
+        if [ ! -f "$live_dir/$file" ]; then
+            echo -e "${GRAY}  ${ARROW}${NC} Certificate not found for $domain (missing $file)"
+            return 1
+        fi
+        if [ ! -L "$live_dir/$file" ] && ! fix_letsencrypt_structure "$domain"; then
+            echo -e "${GRAY}  ${ARROW}${NC} Certificate not found for $domain (failed to fix structure)"
+            return 1
+        fi
+    done
+
+    if ! is_wildcard_cert "$domain"; then
+        echo -e "${GRAY}  ${ARROW}${NC} Wildcard certificate not found for $domain"
         return 1
     fi
 
-    local live_dir=$(find "$cert_dir" -maxdepth 1 -type d -name "${DOMAIN}*" 2>/dev/null | sort -V | tail -n 1)
-    if [ -n "$live_dir" ] && [ -d "$live_dir" ]; then
-        local files=("cert.pem" "chain.pem" "fullchain.pem" "privkey.pem")
-        for file in "${files[@]}"; do
-            local file_path="$live_dir/$file"
-            if [ ! -f "$file_path" ]; then
-                echo -e "${GRAY}  ${ARROW}${NC} Certificate not found for $DOMAIN (missing $file)${NC}"
-                return 1
-            fi
-            if [ ! -L "$file_path" ]; then
-                fix_letsencrypt_structure "$(basename "$live_dir")"
-                if [ $? -ne 0 ]; then
-                    echo -e "${GRAY}  ${ARROW}${NC} Certificate not found for $DOMAIN (failed to fix structure)${NC}"
-                    return 1
-                fi
-            fi
-        done
-        echo -e "${GRAY}  ${ARROW}${NC} Certificates for $(basename "$live_dir")"
-        return 0
-    fi
-
-    local base_domain=$(extract_domain "$DOMAIN")
-    if [ "$base_domain" != "$DOMAIN" ]; then
-        live_dir=$(find "$cert_dir" -maxdepth 1 -type d -name "${base_domain}*" 2>/dev/null | sort -V | tail -n 1)
-        if [ -n "$live_dir" ] && [ -d "$live_dir" ] && is_wildcard_cert "$base_domain"; then
-            echo -e "${GRAY}  ${ARROW}${NC} Wildcard certificate found for $DOMAIN"
-            return 0
-        fi
-    fi
-
-    echo -e "${GRAY}  ${ARROW}${NC} Certificate not found for $DOMAIN${NC}"
-    return 1
-}
-
-check_api() {
-    local attempts=3
-    local attempt=1
-
-    while [ $attempt -le $attempts ]; do
-        if [[ $CLOUDFLARE_API_KEY =~ [A-Z] ]]; then
-            api_response=$(curl --silent --request GET --url https://api.cloudflare.com/client/v4/zones --header "Authorization: Bearer ${CLOUDFLARE_API_KEY}" --header "Content-Type: application/json")
-        else
-            api_response=$(curl --silent --request GET --url https://api.cloudflare.com/client/v4/zones --header "X-Auth-Key: ${CLOUDFLARE_API_KEY}" --header "X-Auth-Email: ${CLOUDFLARE_EMAIL}" --header "Content-Type: application/json")
-        fi
-
-        if echo "$api_response" | grep -q '"success":true'; then
-            echo -e "${GREEN}Cloudflare API key and email are valid${NC}"
-            return 0
-        else
-            echo -e "${RED}Invalid Cloudflare API key or email. Attempt $attempt of $attempts.${NC}"
-            if [ $attempt -lt $attempts ]; then
-                echo -ne "${CYAN}Enter your Cloudflare API token or global API key: ${NC}"
-                read CLOUDFLARE_API_KEY
-                echo -ne "${CYAN}Enter your Cloudflare registered email: ${NC}"
-                read CLOUDFLARE_EMAIL
-            fi
-            attempt=$((attempt + 1))
-        fi
-    done
-    echo -e "${RED}Invalid Cloudflare API token or email after $attempts attempts.${NC}"
-    exit 1
+    echo -e "${GRAY}  ${ARROW}${NC} Certificates for $domain"
 }
 
 get_certificates() {
-    local DOMAIN=$1
-    local BASE_DOMAIN=$(extract_domain "$DOMAIN")
-    local WILDCARD_DOMAIN="*.$BASE_DOMAIN"
-
-    if [ -d "/etc/letsencrypt/live/$BASE_DOMAIN" ] && is_wildcard_cert "$BASE_DOMAIN"; then
-        echo -e "${GREEN}${CHECK}${NC} Wildcard certificate already exists for $BASE_DOMAIN"
-        return 0
-    fi
+    local domain="$1"
 
     if [[ -z "$CLOUDFLARE_EMAIL" || -z "$CLOUDFLARE_API_KEY" ]]; then
         echo -e "${YELLOW}${WARNING}${NC} Cloudflare credentials not provided. Skipping SSL certificate generation."
@@ -791,63 +746,48 @@ get_certificates() {
         return 1
     fi
 
-    echo -e "${GRAY}  ${ARROW}${NC} Generating wildcard certificates for $BASE_DOMAIN"
+    echo -e "${GRAY}  ${ARROW}${NC} Generating wildcard certificates for $domain"
 
     mkdir -p ~/.secrets/certbot > /dev/null 2>&1
-    cat > ~/.secrets/certbot/cloudflare.ini <<EOF
-dns_cloudflare_email = $CLOUDFLARE_EMAIL
-dns_cloudflare_api_key = $CLOUDFLARE_API_KEY
-EOF
+    # A Global API Key is 37 hex characters and needs the account email; anything else is an API token.
+    if [[ "$CLOUDFLARE_API_KEY" =~ ^[0-9a-f]{37}$ ]]; then
+        printf 'dns_cloudflare_email = %s\ndns_cloudflare_api_key = %s\n' \
+            "$CLOUDFLARE_EMAIL" "$CLOUDFLARE_API_KEY" > ~/.secrets/certbot/cloudflare.ini
+    else
+        printf 'dns_cloudflare_api_token = %s\n' "$CLOUDFLARE_API_KEY" > ~/.secrets/certbot/cloudflare.ini
+    fi
     chmod 600 ~/.secrets/certbot/cloudflare.ini
 
     if certbot certonly \
         --dns-cloudflare \
         --dns-cloudflare-credentials ~/.secrets/certbot/cloudflare.ini \
         --dns-cloudflare-propagation-seconds 30 \
-        -d "$BASE_DOMAIN" \
-        -d "$WILDCARD_DOMAIN" \
+        --cert-name "$domain" \
+        -d "$domain" \
+        -d "*.$domain" \
         --email "$CLOUDFLARE_EMAIL" \
         --agree-tos \
         --non-interactive \
         --key-type ecdsa \
-        --elliptic-curve secp384r1 > /dev/null 2>&1; then
-        echo -e "${GRAY}  ${ARROW}${NC} Successfully received certificates for $BASE_DOMAIN"
+        --elliptic-curve secp384r1 > /tmp/.certbot.log 2>&1; then
+        check_certificates "$domain" || return 1
+        echo -e "${GRAY}  ${ARROW}${NC} Successfully received certificates for $domain"
     else
-        echo -e "${RED}  ${CROSS}${NC} Failed to generate certificates for $BASE_DOMAIN"
+        cat /tmp/.certbot.log
+        echo -e "${RED}  ${CROSS}${NC} Failed to generate certificates for $domain"
         return 1
-    fi
-
-    if [ ! -d "/etc/letsencrypt/live/$DOMAIN" ]; then
-        echo -e "${RED}Certificate generation failed for $DOMAIN${NC}"
-        exit 1
     fi
 }
 
-check_cert_expiry() {
-    local domain="$1"
-    local cert_dir="/etc/letsencrypt/live"
-    local live_dir=$(find "$cert_dir" -maxdepth 1 -type d -name "${domain}*" | sort -V | tail -n 1)
-    if [ -z "$live_dir" ] || [ ! -d "$live_dir" ]; then
-        return 1
+set_renew_hook() {
+    local renewal_conf="/etc/letsencrypt/renewal/$1.conf"
+    local target_dir=$2
+    local hook="renew_hook = sh -c 'if [ -f $target_dir/docker-compose.yml ]; then cd $target_dir && docker compose up -d --force-recreate --no-deps remnawave-nginx; fi'"
+
+    if [ -f "$renewal_conf" ] && ! grep -Fxq "$hook" "$renewal_conf"; then
+        sed -i '/^renew_hook/d' "$renewal_conf"
+        echo "$hook" >> "$renewal_conf"
     fi
-    local cert_file="$live_dir/fullchain.pem"
-    if [ ! -f "$cert_file" ]; then
-        return 1
-    fi
-    local expiry_date=$(openssl x509 -in "$cert_file" -noout -enddate | sed 's/notAfter=//')
-    if [ -z "$expiry_date" ]; then
-        echo -e "${RED}Error parsing certificate expiry date.${NC}"
-        return 1
-    fi
-    local expiry_epoch=$(TZ=UTC date -d "$expiry_date" +%s 2>/dev/null)
-    if [ $? -ne 0 ]; then
-        echo -e "${RED}Error parsing certificate expiry date.${NC}"
-        return 1
-    fi
-    local current_epoch=$(date +%s)
-    local days_left=$(( (expiry_epoch - current_epoch) / 86400 ))
-    echo "$days_left"
-    return 0
 }
 
 fix_letsencrypt_structure() {
@@ -916,9 +856,7 @@ fix_letsencrypt_structure() {
     if [ -d "/opt/remnanode" ]; then
         target_dir="/opt/remnanode"
     fi
-    local expected_hook="renew_hook = sh -c 'cd $target_dir && docker compose down remnawave-nginx && docker compose up -d remnawave-nginx && docker compose exec remnawave-nginx nginx -s reload'"
-    sed -i '/^renew_hook/d' "$renewal_conf"
-    echo "$expected_hook" >> "$renewal_conf"
+    set_renew_hook "$domain" "$target_dir"
 
     chmod 644 "$live_dir/cert.pem" "$live_dir/chain.pem" "$live_dir/fullchain.pem"
     chmod 600 "$live_dir/privkey.pem"
@@ -927,249 +865,108 @@ fix_letsencrypt_structure() {
 
 handle_certificates() {
     local -n domains_to_check_ref=$1
-    local cert_method="$2"
-    local letsencrypt_email="$3"
-    local target_dir="${4:-/opt/remnawave}"
+    local target_dir="${2:-/opt/remnawave}"
 
     declare -A unique_domains
-    local need_certificates=false
-    local min_days_left=9999
+    local missing_domains=()
+    local domain
 
     echo -e "${CYAN}${INFO}${NC} Checking certificates..."
     sleep 1
 
     for domain in "${!domains_to_check_ref[@]}"; do
+        unique_domains["$(extract_domain "$domain")"]="1"
+    done
+
+    for domain in "${!unique_domains[@]}"; do
         if ! check_certificates "$domain"; then
-            need_certificates=true
-        else
-            if days_left=$(check_cert_expiry "$domain"); then
-                if [ "$days_left" -lt "$min_days_left" ]; then
-                    min_days_left=$days_left
-                fi
-            fi
+            missing_domains+=("$domain")
         fi
     done
 
-    if [ "$need_certificates" = true ]; then
-        cert_method="1"
-    else
-        echo -e "${GREEN}${CHECK}${NC} All certificates already exist"
-        echo
-        cert_method="1"
-    fi
-
-    declare -A cert_domains_added
-    if [ "$need_certificates" = true ] && [ "$cert_method" == "1" ]; then
-        for domain in "${!domains_to_check_ref[@]}"; do
-            local base_domain=$(extract_domain "$domain")
-            unique_domains["$base_domain"]="1"
-        done
-
-        for domain in "${!unique_domains[@]}"; do
-            get_certificates "$domain"
-            if [ $? -ne 0 ]; then
+    if [ "${#missing_domains[@]}" -gt 0 ]; then
+        for domain in "${missing_domains[@]}"; do
+            if ! get_certificates "$domain"; then
                 echo -e "${RED}Certificate generation failed. Please check your input and DNS settings. $domain${NC}"
                 return 1
-            fi
-            min_days_left=90
-            if [ -z "${cert_domains_added[$domain]}" ]; then
-                echo "      - /etc/letsencrypt/live/$domain/fullchain.pem:/etc/nginx/ssl/$domain/fullchain.pem:ro" >> "$target_dir/docker-compose.yml"
-                echo "      - /etc/letsencrypt/live/$domain/privkey.pem:/etc/nginx/ssl/$domain/privkey.pem:ro" >> "$target_dir/docker-compose.yml"
-                cert_domains_added["$domain"]="1"
             fi
         done
         echo -e "${GREEN}${CHECK}${NC} Certificates created successfully"
         echo
     else
-        for domain in "${!domains_to_check_ref[@]}"; do
-            local base_domain=$(extract_domain "$domain")
-            local cert_domain="$domain"
-            if [ -d "/etc/letsencrypt/live/$base_domain" ] && is_wildcard_cert "$base_domain"; then
-                cert_domain="$base_domain"
-            fi
-            if [ -z "${cert_domains_added[$cert_domain]}" ]; then
-                echo "      - /etc/letsencrypt/live/$cert_domain/fullchain.pem:/etc/nginx/ssl/$cert_domain/fullchain.pem:ro" >> "$target_dir/docker-compose.yml"
-                echo "      - /etc/letsencrypt/live/$cert_domain/privkey.pem:/etc/nginx/ssl/$cert_domain/privkey.pem:ro" >> "$target_dir/docker-compose.yml"
-                cert_domains_added["$cert_domain"]="1"
-            fi
-        done
+        echo -e "${GREEN}${CHECK}${NC} All certificates already exist"
+        echo
     fi
 
-    local cron_command="/usr/bin/certbot renew --quiet"
+    # certbot renews only certificates that are due, so a daily run is safe.
+    local renew_rule="0 5 * * * /usr/bin/certbot renew --quiet"
 
     echo -e "${CYAN}${INFO}${NC} Configuring certificate renewal..."
-    if ! crontab -u root -l 2>/dev/null | grep -q "/usr/bin/certbot renew"; then
-        echo -e "${GRAY}  ${ARROW}${NC} Adding cron job for certificate renewal"
-        if [ "$min_days_left" -le 30 ]; then
-            echo -e "${GRAY}  ${ARROW}${NC} Certificates will expire soon in $min_days_left days"
-            add_cron_rule "0 5 * * * $cron_command"
-        else
-            add_cron_rule "0 5 1 */2 * $cron_command"
-        fi
-        echo -e "${GREEN}${CHECK}${NC} Certificate renewal configured"
-        echo
-    else
-        echo -e "${GRAY}  ${ARROW}${NC} Cron job for certificate renewal already exists"
-        echo -e "${GREEN}${CHECK}${NC} Certificate renewal configured"
-        echo
-    fi
+    echo -e "${GRAY}  ${ARROW}${NC} Adding cron job for certificate renewal"
+    add_cron_rule "$renew_rule" "0 5 1 */2 * /usr/bin/certbot renew --quiet"
 
     for domain in "${!unique_domains[@]}"; do
-        if [ -f "/etc/letsencrypt/renewal/$domain.conf" ]; then
-            desired_hook="renew_hook = sh -c 'cd $target_dir && docker compose down remnawave-nginx && docker compose up -d remnawave-nginx'"
-            if ! grep -q "renew_hook" "/etc/letsencrypt/renewal/$domain.conf"; then
-                echo "$desired_hook" >> "/etc/letsencrypt/renewal/$domain.conf"
-            elif ! grep -Fx "$desired_hook" "/etc/letsencrypt/renewal/$domain.conf"; then
-                sed -i "/renew_hook/c\\$desired_hook" "/etc/letsencrypt/renewal/$domain.conf"
-                echo -e "${YELLOW}Updating cron job to match certificate expiry.${NC}"
-            fi
-        fi
+        set_renew_hook "$domain" "$target_dir"
     done
+    echo -e "${GREEN}${CHECK}${NC} Certificate renewal configured"
+    echo
 }
 
 #=======================
 # API REQUEST FUNCTIONS
 #=======================
 
+# Prints the response body. Fails on a transport error or a non-2xx status; 204 has an empty body.
 make_api_request() {
     local method=$1
     local url=$2
     local token=$3
-    local data=$4
-
-    local headers=(
+    local data=${4:-}
+    local response status
+    local args=(-sS --connect-timeout 10 --max-time 30 -X "$method"
         -H "Authorization: Bearer $token"
         -H "Content-Type: application/json"
-        -H "X-Forwarded-For: ${url#http://}"
+        -H "X-Forwarded-For: 127.0.0.1"
         -H "X-Forwarded-Proto: https"
-        -H "X-Remnawave-Client-Type: browser"
-    )
+        -H "X-Remnawave-Client-Type: browser")
 
     if [ -n "$data" ]; then
-        curl -s -X "$method" "$url" "${headers[@]}" -d "$data"
-    else
-        curl -s -X "$method" "$url" "${headers[@]}"
+        args+=(-d "$data")
     fi
+    response=$(curl "${args[@]}" -w $'\n%{http_code}' "$url") || return 1
+    status="${response##*$'\n'}"
+    response="${response%$'\n'*}"
+
+    if [[ "$status" != 2?? ]]; then
+        echo -e "${RED}${CROSS}${NC} Panel API $method /${url#http://*/} failed (HTTP $status): $response" >&2
+        return 1
+    fi
+    printf '%s' "$response"
 }
 
 register_remnawave() {
     local domain_url=$1
     local username=$2
     local password=$3
-    local token=$4
 
-    local register_data='{"username":"'"$username"'","password":"'"$password"'"}'
-    local register_response=$(make_api_request "POST" "http://$domain_url/api/auth/register" "$token" "$register_data")
-
-    if [ -z "$register_response" ]; then
-        echo -e "${RED}Registration error - empty server response${NC}"
-    elif [[ "$register_response" == *"accessToken"* ]]; then
-        echo "$register_response" | jq -r '.response.accessToken'
-    else
-        echo -e "${RED}Registration error: $register_response${NC}"
-    fi
+    local register_data register_response
+    register_data=$(jq -n --arg username "$username" --arg password "$password" \
+        '{ username: $username, password: $password }')
+    register_response=$(make_api_request "POST" "http://$domain_url/api/auth/register" "" "$register_data") ||
+        error "Failed to register admin user"
+    jq -er '.response.accessToken | strings | select(length > 0)' <<< "$register_response" ||
+        error "Registration response has no access token"
 }
-
-get_panel_token() {
-    TOKEN_FILE="${DIR_REMNAWAVE}/token"
-    ENV_FILE="/opt/remnawave/.env"
-    local domain_url="127.0.0.1:3000"
-    
-    local oauth_enabled=false
-    if [ -f "$ENV_FILE" ]; then
-        if grep -q "^TELEGRAM_OAUTH_ENABLED=true" "$ENV_FILE" || \
-           grep -q "^OAUTH2_GITHUB_ENABLED=true" "$ENV_FILE" || \
-           grep -q "^OAUTH2_POCKETID_ENABLED=true" "$ENV_FILE" || \
-           grep -q "^OAUTH2_YANDEX_ENABLED=true" "$ENV_FILE"; then
-            oauth_enabled=true
-        fi
-    fi
-    
-    if [ -f "$TOKEN_FILE" ]; then
-        token=$(cat "$TOKEN_FILE")
-        echo -e "${YELLOW}Using saved token...${NC}"
-        local test_response=$(make_api_request "GET" "${domain_url}/api/config-profiles" "$token")
-        
-        if [ -z "$test_response" ] || ! echo "$test_response" | jq -e '.response.configProfiles' > /dev/null 2>&1; then
-            if echo "$test_response" | grep -q '"statusCode":401' || \
-               echo "$test_response" | jq -e '.message | test("Unauthorized")' > /dev/null 2>&1; then
-                echo -e "${RED}Saved token is invalid. Requesting a new one...${NC}"
-            else
-                echo -e "${RED}Saved token is invalid. Requesting a new one...: $test_response${NC}"
-            fi
-            token=""
-        fi
-    fi
-    
-    if [ -z "$token" ]; then
-        if [ "$oauth_enabled" = true ]; then
-            echo -e "${YELLOW}${WARNING}${NC} ${RED}OAuth is enabled. Manual token creation required.${NC}"
-            printf "${YELLOW}Create API token in panel settings at https://%s and paste it below.${NC}\n" "$PANEL_DOMAIN"
-            echo
-            echo -ne "${CYAN}Enter API token: ${NC}"
-            read token
-            echo
-            if [ -z "$token" ]; then
-                echo -e "${RED}API token cannot be empty${NC}"
-                return 1
-            fi
-            
-            local test_response=$(make_api_request "GET" "${domain_url}/api/config-profiles" "$token")
-            if [ -z "$test_response" ] || ! echo "$test_response" | jq -e '.response.configProfiles' > /dev/null 2>&1; then
-                echo -e "${RED}Saved token is invalid. Requesting a new one...: $test_response${NC}"
-                return 1
-            fi
-        else
-            echo -ne "${CYAN}Enter panel username: ${NC}"
-            read username
-            echo -ne "${CYAN}Enter panel password: ${NC}"
-            read password
-            
-            local login_response=$(make_api_request "POST" "${domain_url}/api/auth/login" "" "{\"username\":\"$username\",\"password\":\"$password\"}")
-            token=$(echo "$login_response" | jq -r '.response.accessToken // .accessToken // ""')
-            if [ -z "$token" ] || [ "$token" == "null" ]; then
-                echo -e "${RED}Failed to get token.: $login_response${NC}"
-                return 1
-            fi
-        fi
-        
-        echo "$token" > "$TOKEN_FILE"
-        echo -e "${GREEN}Token successfully received and saved${NC}"
-    else
-        echo -e "${GREEN}Token successfully used${NC}"
-    fi
-    
-    local final_test_response=$(make_api_request "GET" "${domain_url}/api/config-profiles" "$token")
-    if [ -z "$final_test_response" ] || ! echo "$final_test_response" | jq -e '.response.configProfiles' > /dev/null 2>&1; then
-        echo -e "${RED}Saved token is invalid. Requesting a new one...: $final_test_response${NC}"
-        return 1
-    fi
-}
-
 
 generate_xray_keys() {
     local domain_url=$1
     local token=$2
 
-    local api_response=$(make_api_request "GET" "http://$domain_url/api/system/tools/x25519/generate" "$token")
-
-    if [ -z "$api_response" ]; then
-        echo -e "${RED}Failed to generate keys.${NC}"
-        return 1
-    fi
-
-    if echo "$api_response" | jq -e '.errorCode' > /dev/null 2>&1; then
-        local error_message=$(echo "$api_response" | jq -r '.message')
-        echo -e "${RED}Failed to generate keys.: $error_message${NC}"
-    fi
-
-    local private_key=$(echo "$api_response" | jq -r '.response.keypairs[0].privateKey')
-
-    if [ -z "$private_key" ] || [ "$private_key" = "null" ]; then
-        echo -e "${RED}Failed to extract private key from response.${NC}"
-    fi
-
-    echo "$private_key"
+    local api_response
+    api_response=$(make_api_request "GET" "http://$domain_url/api/system/tools/x25519/generate" "$token") ||
+        error "Failed to generate keys"
+    jq -er '.response.keypairs[0].privateKey | strings | select(length > 0)' <<< "$api_response" ||
+        error "Failed to extract private key from response"
 }
 
 create_node_api() {
@@ -1180,77 +977,50 @@ create_node_api() {
     local node_address="${5:-172.30.0.1}"
     local node_name="${6:-Default}"
 
-    local node_data=$(cat <<EOF
-{
-    "name": "$node_name",
-    "address": "$node_address",
-    "port": 2222,
-    "configProfile": {
-        "activeConfigProfileUuid": "$config_profile_uuid",
-        "activeInbounds": ["$inbound_uuid"]
-    },
-    "isTrafficTrackingActive": false,
-    "trafficLimitBytes": 0,
-    "notifyPercent": 0,
-    "trafficResetDay": 31,
-    "excludedInbounds": [],
-    "countryCode": "XX",
-    "consumptionMultiplier": 1.0
-}
-EOF
-)
+    local node_data
+    node_data=$(jq -n \
+        --arg name "$node_name" \
+        --arg address "$node_address" \
+        --arg profile_uuid "$config_profile_uuid" \
+        --arg inbound_uuid "$inbound_uuid" \
+        '{
+            name: $name,
+            address: $address,
+            port: 2222,
+            configProfile: {
+                activeConfigProfileUuid: $profile_uuid,
+                activeInbounds: [$inbound_uuid]
+            },
+            isTrafficTrackingActive: false,
+            trafficLimitBytes: 0,
+            notifyPercent: 0,
+            trafficResetDay: 31,
+            countryCode: "XX",
+            consumptionMultiplier: 1.0
+        }')
 
-    local node_response=$(make_api_request "POST" "http://$domain_url/api/nodes" "$token" "$node_data")
-
-    if [ -z "$node_response" ]; then
-        echo -e "${RED}Empty response from server when creating node.${NC}"
-    fi
-
-    if ! echo "$node_response" | jq -e '.response.uuid' > /dev/null; then
-        echo -e "${RED}Failed to create node.${NC}"
-        return 1
+    local node_response
+    node_response=$(make_api_request "POST" "http://$domain_url/api/nodes" "$token" "$node_data") ||
+        error "Failed to create node"
+    if ! jq -e '.response.uuid' <<< "$node_response" > /dev/null 2>&1; then
+        error "Failed to create node: $node_response"
     fi
 }
 
-get_config_profiles() {
+delete_default_profile() {
     local domain_url="$1"
     local token="$2"
 
-    local config_response=$(make_api_request "GET" "http://$domain_url/api/config-profiles" "$token")
-    if [ -z "$config_response" ] || ! echo "$config_response" | jq -e '.' > /dev/null 2>&1; then
-        echo -e "${RED}No config profiles found${NC}"
-        return 1
-    fi
-
-    local profile_uuid=$(echo "$config_response" | jq -r '.response.configProfiles[] | select(.name == "Default-Profile") | .uuid' 2>/dev/null)
+    local config_response profile_uuid
+    config_response=$(make_api_request "GET" "http://$domain_url/api/config-profiles" "$token") ||
+        error "Failed to read config profiles"
+    profile_uuid=$(jq -r '.response.configProfiles[] | select(.name == "Default-Profile") | .uuid' <<< "$config_response")
     if [ -z "$profile_uuid" ]; then
-        echo -e "${YELLOW}Default-Profile not found${NC}"
         return 0
     fi
 
-    echo "$profile_uuid"
-    return 0
-}
-
-delete_config_profile() {
-    local domain_url="$1"
-    local token="$2"
-    local profile_uuid="$3"
-
-    if [ -z "$profile_uuid" ]; then
-        profile_uuid=$(get_config_profiles "$domain_url" "$token")
-        if [ $? -ne 0 ] || [ -z "$profile_uuid" ]; then
-            return 0
-        fi
-    fi
-
-    local delete_response=$(make_api_request "DELETE" "http://$domain_url/api/config-profiles/$profile_uuid" "$token")
-    if [ -z "$delete_response" ] || ! echo "$delete_response" | jq -e '.' > /dev/null 2>&1; then
-        echo -e "${RED}Failed to delete profile${NC}"
-        return 1
-    fi
-
-    return 0
+    make_api_request "DELETE" "http://$domain_url/api/config-profiles/$profile_uuid" "$token" > /dev/null ||
+        error "Failed to delete Default-Profile"
 }
 
 create_config_profile() {
@@ -1382,15 +1152,14 @@ create_config_profile() {
         }
     }')
 
-    local response=$(make_api_request "POST" "http://$domain_url/api/config-profiles" "$token" "$request_body")
-    if [ -z "$response" ] || ! echo "$response" | jq -e '.response.uuid' > /dev/null; then
-        echo -e "${RED}Failed to create config profile: $response${NC}"
-    fi
+    local response
+    response=$(make_api_request "POST" "http://$domain_url/api/config-profiles" "$token" "$request_body") ||
+        error "Failed to create config profile"
 
     local config_uuid=$(echo "$response" | jq -r '.response.uuid')
     local inbound_uuid=$(echo "$response" | jq -r '.response.inbounds[0].uuid')
     if [ -z "$config_uuid" ] || [ "$config_uuid" = "null" ] || [ -z "$inbound_uuid" ] || [ "$inbound_uuid" = "null" ]; then
-        echo -e "${RED}Failed to create config profile: Invalid UUIDs in response: $response${NC}"
+        error "Failed to create config profile: Invalid UUIDs in response: $response"
     fi
 
     echo "$config_uuid $inbound_uuid"
@@ -1417,64 +1186,40 @@ create_host() {
         host: "",
         alpn: null,
         fingerprint: "firefox",
-        allowInsecure: false,
         isDisabled: false,
         securityLayer: "DEFAULT"
     }')
 
-    local response=$(make_api_request "POST" "http://$domain_url/api/hosts" "$token" "$request_body")
-
-    if [ -z "$response" ]; then
-        echo -e "${RED}Empty response from server when creating host.${NC}"
-    fi
-
-    if ! echo "$response" | jq -e '.response.uuid' > /dev/null; then
-        echo -e "${RED}Failed to create host.${NC}"
-        return 1
+    local response
+    response=$(make_api_request "POST" "http://$domain_url/api/hosts" "$token" "$request_body") ||
+        error "Failed to create host"
+    if ! jq -e '.response.uuid' <<< "$response" > /dev/null 2>&1; then
+        error "Failed to create host: $response"
     fi
 }
 
 create_bot_token() {
     local domain_url=$1
     local token=$2
-    
-    local token_response=$(curl -s -X POST "http://$domain_url/api/tokens" \
-        -H "Host: $PANEL_DOMAIN" \
-        -H "Authorization: Bearer $token" \
-        -H "Content-Type: application/json" \
-        -H "X-Remnawave-Client-Type: browser" \
-        -H "X-Forwarded-For: 127.0.0.1" \
-        -H "X-Forwarded-Proto: https" \
-        -H "X-Forwarded-Host: $PANEL_DOMAIN" \
-        -d '{
-            "tokenName": "Bot API Token",
-            "tokenDescription": "API token for bot integration and webhook notifications"
-        }')
 
-    local bot_token=$(echo "$token_response" | jq -r '.response.token // empty')
-    
-    if [ -n "$bot_token" ] && [ "$bot_token" != "null" ]; then
-        echo "$bot_token"
-        return 0
-    else
-        return 1
-    fi
+    local token_response
+    token_response=$(make_api_request "POST" "http://$domain_url/api/tokens" "$token" \
+        '{ "name": "Bot API Token", "expiresInDays": 3650 }') || error "Failed to create the API token"
+    jq -er '.response.token | strings | select(length > 0)' <<< "$token_response" ||
+        error "Panel did not return the API token"
 }
 
 get_default_squad() {
     local domain_url=$1
     local token=$2
 
-    local response=$(make_api_request "GET" "http://$domain_url/api/internal-squads" "$token")
-    if [ -z "$response" ] || ! echo "$response" | jq -e '.response.internalSquads' > /dev/null 2>&1; then
-        echo -e "${RED}Failed to get squad: $response${NC}"
-        return 1
-    fi
+    local response
+    response=$(make_api_request "GET" "http://$domain_url/api/internal-squads" "$token") ||
+        error "Failed to get squad"
 
     local squad_uuids=$(echo "$response" | jq -r '.response.internalSquads[].uuid' 2>/dev/null)
     if [ -z "$squad_uuids" ]; then
-        echo -e "${YELLOW}No squads found${NC}"
-        return 0
+        error "No squads found"
     fi
 
     local valid_uuids=""
@@ -1485,13 +1230,12 @@ get_default_squad() {
         if [[ $uuid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
             valid_uuids+="$uuid\n"
         else
-            echo -e "${RED}Invalid UUID format: $uuid${NC}"
+            echo -e "${RED}Invalid UUID format: $uuid${NC}" >&2
         fi
     done <<< "$squad_uuids"
 
     if [ -z "$valid_uuids" ]; then
-        echo -e "${YELLOW}No valid squads found${NC}"
-        return 0
+        error "No valid squads found"
     fi
 
     echo -e "$valid_uuids" | sed '/^$/d'
@@ -1505,20 +1249,16 @@ update_squad() {
     local inbound_uuid=$4
 
     if [[ ! $squad_uuid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
-        echo -e "${RED}Invalid squad UUID: $squad_uuid${NC}"
-        return 1
+        error "Invalid squad UUID: $squad_uuid"
     fi
 
     if [[ ! $inbound_uuid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
-        echo -e "${RED}Invalid inbound UUID: $inbound_uuid${NC}"
-        return 1
+        error "Invalid inbound UUID: $inbound_uuid"
     fi
 
-    local squad_response=$(make_api_request "GET" "http://$domain_url/api/internal-squads" "$token")
-    if [ -z "$squad_response" ] || ! echo "$squad_response" | jq -e '.response.internalSquads' > /dev/null 2>&1; then
-        echo -e "${RED}Failed to get squad: $squad_response${NC}"
-        return 1
-    fi
+    local squad_response
+    squad_response=$(make_api_request "GET" "http://$domain_url/api/internal-squads" "$token") ||
+        error "Failed to get squad"
 
     local existing_inbounds=$(echo "$squad_response" | jq -r --arg uuid "$squad_uuid" '.response.internalSquads[] | select(.uuid == $uuid) | .inbounds[].uuid' 2>/dev/null)
     if [ -z "$existing_inbounds" ]; then
@@ -1534,10 +1274,11 @@ update_squad() {
         inbounds: $inbounds
     }')
 
-    local response=$(make_api_request "PATCH" "http://$domain_url/api/internal-squads" "$token" "$request_body")
-    if [ -z "$response" ] || ! echo "$response" | jq -e '.response.uuid' > /dev/null 2>&1; then
-        echo -e "${RED}Failed to update squad: $response${NC}"
-        return 1
+    local response
+    response=$(make_api_request "PATCH" "http://$domain_url/api/internal-squads" "$token" "$request_body") ||
+        error "Failed to update squad"
+    if ! jq -e '.response.uuid' <<< "$response" > /dev/null 2>&1; then
+        error "Failed to update squad: $response"
     fi
 
     return 0
@@ -1548,8 +1289,6 @@ update_squad() {
 #===============================
 
 randomhtml() {
-    local template_source="$1"
-
     cd /opt/ || { echo "Error unpacking archive"; exit 1; }
 
     rm -f main.zip 2>/dev/null
@@ -1558,14 +1297,16 @@ randomhtml() {
     echo -e "${GRAY}  ${ARROW}${NC} Installing random template for camouflage site"
     echo -e "${GRAY}  ${ARROW}${NC} Downloading and extracting template"
 
-    template_urls=(
-        "https://github.com/supermegaelf/simple-web-templates/archive/refs/heads/main.zip"
-    )
-
-    selected_url=${template_urls[0]}
-
-    while ! wget -q --timeout=30 --tries=10 --retry-connrefused "$selected_url"; do
-        echo "Download failed, retrying..."
+    local template_url="https://github.com/supermegaelf/simple-web-templates/archive/refs/heads/main.zip"
+    local attempt
+    for ((attempt=1; attempt<=5; attempt++)); do
+        if wget -q --timeout=30 --tries=10 --retry-connrefused "$template_url"; then
+            break
+        fi
+        if [ "$attempt" -eq 5 ]; then
+            error "Failed to download the camouflage template"
+        fi
+        echo -e "${YELLOW}  ${WARNING}${NC} Download failed, retrying..."
         sleep 3
     done
 
@@ -1625,7 +1366,7 @@ randomhtml() {
         echo "Error unpacking archive" && exit 1
     fi
 
-    if ! find "/var/www/html" -type f -name "*.html" -exec grep -q "$random_meta_name" {} \; 2>/dev/null; then
+    if ! grep -rqs --include='*.html' "$random_meta_name" /var/www/html; then
         echo -e "${RED}Failed to modify HTML files${NC}"
         return 1
     fi
@@ -1643,18 +1384,8 @@ create_panel() {
     
     mkdir -p /opt/remnawave && cd /opt/remnawave
 
-    check_domain "$PANEL_DOMAIN" true true
-    local panel_check_result=$?
-    if [ $panel_check_result -eq 2 ]; then
-        echo -e "${RED}Installation aborted by user${NC}"
-        exit 1
-    fi
-
-    check_domain "$SUB_DOMAIN" true true
-    local sub_check_result=$?
-    if [ $sub_check_result -eq 2 ]; then
-        echo -e "${RED}Installation aborted by user${NC}"
-        exit 1
+    if ! check_domain "$PANEL_DOMAIN" true true || ! check_domain "$SUB_DOMAIN" true true; then
+        error "Installation aborted by user"
     fi
 
     if [ "$PANEL_DOMAIN" = "$SUB_DOMAIN" ] || [ "$PANEL_DOMAIN" = "$SELFSTEAL_DOMAIN" ] || [ "$SUB_DOMAIN" = "$SELFSTEAL_DOMAIN" ]; then
@@ -1662,17 +1393,10 @@ create_panel() {
         exit 1
     fi
 
-    local PANEL_BASE_DOMAIN=$(extract_domain "$PANEL_DOMAIN")
-    local SUB_BASE_DOMAIN=$(extract_domain "$SUB_DOMAIN")
-
-    declare -A unique_domains
-    unique_domains["$PANEL_BASE_DOMAIN"]=1
-    unique_domains["$SUB_BASE_DOMAIN"]=1
-
     declare -A domains_to_check
     domains_to_check["$PANEL_DOMAIN"]=1
     domains_to_check["$SUB_DOMAIN"]=1
-    handle_certificates domains_to_check "$CERT_METHOD" "$LETSENCRYPT_EMAIL"
+    handle_certificates domains_to_check
 
     PANEL_CERT_DOMAIN=$(extract_domain "$PANEL_DOMAIN")
     SUB_CERT_DOMAIN=$(extract_domain "$SUB_DOMAIN")
@@ -1823,6 +1547,7 @@ SUBSCRIPTION_MARZBAN_LEGACY_SECRET_KEY=
 SUBSCRIPTION_REMNAWAVE_API_TOKEN=
 SUBSCRIPTION_CUSTOM_SUB_PREFIX=sub
 EOL
+    chmod 600 .env
 
     cat > docker-compose.yml <<EOF
 services:
@@ -1993,10 +1718,6 @@ done
     cat > /opt/remnawave/nginx.conf <<EOL
 upstream remnawave {
     server 127.0.0.1:3000;
-}
-
-upstream json {
-    server 127.0.0.1:3010;
 }
 
 map \$http_upgrade \$connection_upgrade {
@@ -2209,24 +1930,35 @@ EOL
 
     local domain_url="127.0.0.1:3000"
     echo -e "${GRAY}  ${ARROW}${NC} Checking containers availability"
-    until curl -s "http://$domain_url/api/auth/register" \
-        --header 'X-Forwarded-For: 127.0.0.1' \
-        --header 'X-Forwarded-Proto: https' \
-        > /dev/null; do
+    local attempt status
+    for ((attempt=1; attempt<=60; attempt++)); do
+        if status=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' \
+            --header 'X-Forwarded-For: 127.0.0.1' \
+            --header 'X-Forwarded-Proto: https' \
+            "http://$domain_url/api/auth/status") && [ "$status" = 200 ]; then
+            break
+        fi
+        if [ "$attempt" -eq 60 ]; then
+            error "Panel did not start. Check logs: cd /opt/remnawave && docker compose logs"
+        fi
         echo -e "${GRAY}  ${ARROW}${NC} Containers are not ready, waiting..."
         sleep 5
     done
 
     echo -e "${GRAY}  ${ARROW}${NC} Registering admin user"
-    local token=$(register_remnawave "$domain_url" "$SUPERADMIN_USERNAME" "$SUPERADMIN_PASSWORD")
+    local token
+    token=$(register_remnawave "$domain_url" "$SUPERADMIN_USERNAME" "$SUPERADMIN_PASSWORD")
 
     echo -e "${GRAY}  ${ARROW}${NC} Generating x25519 keys"
-    local private_key=$(generate_xray_keys "$domain_url" "$token")
+    local private_key
+    private_key=$(generate_xray_keys "$domain_url" "$token")
 
-    delete_config_profile "$domain_url" "$token"
+    delete_default_profile "$domain_url" "$token"
 
     echo -e "${GRAY}  ${ARROW}${NC} Creating config profile"
-    read config_profile_uuid inbound_uuid <<< $(create_config_profile "$domain_url" "$token" "StealConfig" "$SELFSTEAL_DOMAIN" "$private_key")
+    local profile_ids config_profile_uuid inbound_uuid
+    profile_ids=$(create_config_profile "$domain_url" "$token" "StealConfig" "$SELFSTEAL_DOMAIN" "$private_key")
+    read -r config_profile_uuid inbound_uuid <<< "$profile_ids"
 
     echo -e "${GRAY}  ${ARROW}${NC} Creating node configuration"
     create_node_api "$domain_url" "$token" "$config_profile_uuid" "$inbound_uuid" "$SELFSTEAL_DOMAIN" "$NODE_NAME"
@@ -2235,56 +1967,65 @@ EOL
     create_host "$domain_url" "$token" "$inbound_uuid" "$SELFSTEAL_DOMAIN" "$config_profile_uuid" "$HOST_REMARK"
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring default squad"
-    local squad_uuid=$(get_default_squad "$domain_url" "$token")
+    local squad_uuid
+    squad_uuid=$(get_default_squad "$domain_url" "$token")
     update_squad "$domain_url" "$token" "$squad_uuid" "$inbound_uuid"
-    
-    echo -e "${GRAY}  ${ARROW}${NC} Creating bot API token"
-    local bot_token=$(create_bot_token "$domain_url" "$token")
-    if [ -n "$bot_token" ]; then
-        echo "" >> /opt/remnawave/remnawave-vars.sh
-        echo "# API Token for Bot" >> /opt/remnawave/remnawave-vars.sh
-        echo "export REMNAWAVE_TOKEN=\"$bot_token\"" >> /opt/remnawave/remnawave-vars.sh
-        
-        echo -e "${GRAY}  ${ARROW}${NC} Adding API token to .env file"
-        local escaped_token=$(printf '%s\n' "$bot_token" | sed -e 's/[\/&]/\\&/g')
-        sed -i "s|^SUBSCRIPTION_REMNAWAVE_API_TOKEN=.*|SUBSCRIPTION_REMNAWAVE_API_TOKEN=$escaped_token|" /opt/remnawave/.env
-        
-        echo -e "${GRAY}  ${ARROW}${NC} Recreating subscription page container"
-        cd /opt/remnawave
-        if ! docker compose up -d --force-recreate remnawave-subscription-page > /tmp/.compose.log 2>&1; then
-            echo -e "${RED}${CROSS}${NC} Failed to recreate subscription page container:"
-            cat /tmp/.compose.log
-            exit 1
-        fi
 
-        
-        echo -e "${GREEN}${CHECK}${NC} Remnawave panel configured successfully"
-    else
-        echo -e "${RED}${CROSS}${NC} Remnawave panel configuration failed"
+    echo -e "${GRAY}  ${ARROW}${NC} Creating bot API token"
+    local bot_token
+    bot_token=$(create_bot_token "$domain_url" "$token")
+    echo "" >> /opt/remnawave/remnawave-vars.sh
+    echo "# API Token for Bot" >> /opt/remnawave/remnawave-vars.sh
+    echo "export REMNAWAVE_TOKEN=\"$bot_token\"" >> /opt/remnawave/remnawave-vars.sh
+
+    echo -e "${GRAY}  ${ARROW}${NC} Adding API token to .env file"
+    local escaped_token=$(printf '%s\n' "$bot_token" | sed -e 's/[\/&]/\\&/g')
+    sed -i "s|^SUBSCRIPTION_REMNAWAVE_API_TOKEN=.*|SUBSCRIPTION_REMNAWAVE_API_TOKEN=$escaped_token|" /opt/remnawave/.env
+
+    echo -e "${GRAY}  ${ARROW}${NC} Recreating subscription page container"
+    cd /opt/remnawave
+    if ! docker compose up -d --force-recreate remnawave-subscription-page > /tmp/.compose.log 2>&1; then
+        echo -e "${RED}${CROSS}${NC} Failed to recreate subscription page container:"
+        cat /tmp/.compose.log
+        exit 1
     fi
+
+    echo -e "${GREEN}${CHECK}${NC} Remnawave panel configured successfully"
 }
 
 #=====================================
 # NODE PANEL INTEGRATION FUNCTIONS
 #=====================================
 
+# Prints the response body. Fails with a message on a transport error or a non-2xx status; 204 has an empty body.
 make_panel_api_request() {
     local method=$1
     local path=$2
     local data=${3:-}
+    local response status
+    local args=(-s --connect-timeout 10 --max-time 30 -X "$method"
+        -H "Authorization: Bearer $PANEL_NODE_TOKEN"
+        -H "Content-Type: application/json"
+        -H "X-Remnawave-Client-Type: browser")
 
     if [ -n "$data" ]; then
-        curl -s -X "$method" "${PANEL_NODE_URL}${path}" \
-            -H "Authorization: Bearer $PANEL_NODE_TOKEN" \
-            -H "Content-Type: application/json" \
-            -H "X-Remnawave-Client-Type: browser" \
-            -d "$data"
-    else
-        curl -s -X "$method" "${PANEL_NODE_URL}${path}" \
-            -H "Authorization: Bearer $PANEL_NODE_TOKEN" \
-            -H "Content-Type: application/json" \
-            -H "X-Remnawave-Client-Type: browser"
+        args+=(-d "$data")
     fi
+    if ! response=$(curl "${args[@]}" -w $'\n%{http_code}' "${PANEL_NODE_URL}${path}"); then
+        echo -e "${RED}${CROSS}${NC} Panel API is not reachable — check the panel domain" >&2
+        return 1
+    fi
+    status="${response##*$'\n'}"
+    response="${response%$'\n'*}"
+
+    if [ "$status" = 401 ] || [ "$status" = 403 ]; then
+        echo -e "${RED}${CROSS}${NC} Panel API rejected the request (HTTP $status) — check the API token" >&2
+        return 1
+    elif [[ "$status" != 2?? ]]; then
+        echo -e "${RED}${CROSS}${NC} Panel API $method $path failed (HTTP $status): $response" >&2
+        return 1
+    fi
+    printf '%s' "$response"
 }
 
 fetch_stealconfig_from_panel() {
@@ -2293,18 +2034,6 @@ fetch_stealconfig_from_panel() {
     echo -e "${GRAY}  ${ARROW}${NC} Fetching config profiles"
     local profiles_response
     profiles_response=$(make_panel_api_request GET "/api/config-profiles")
-
-    if [ -z "$profiles_response" ] || ! echo "$profiles_response" | jq -e '.' > /dev/null 2>&1; then
-        echo -e "${RED}${CROSS}${NC} No response from panel API — check domain and token"
-        exit 1
-    fi
-
-    local api_error
-    api_error=$(echo "$profiles_response" | jq -r '.message // empty')
-    if [ -n "$api_error" ]; then
-        echo -e "${RED}${CROSS}${NC} Panel API error: $api_error"
-        exit 1
-    fi
 
     STEALCONFIG_UUID=$(echo "$profiles_response" | jq -r '(.response.configProfiles // [])[] | select(.name == "StealConfig") | .uuid')
     STEALCONFIG_CONFIG=$(echo "$profiles_response" | jq -c '(.response.configProfiles // [])[] | select(.name == "StealConfig") | .config')
@@ -2320,6 +2049,42 @@ fetch_stealconfig_from_panel() {
 
 create_node_in_panel() {
     echo -e "${CYAN}${INFO}${NC} Creating node in panel..."
+
+    echo -e "${GRAY}  ${ARROW}${NC} Requesting node Secret Key"
+    local key_response
+    key_response=$(make_panel_api_request GET "/api/keygen")
+    if ! CERTIFICATE=$(jq -er '.response.secretKey | strings | select(length > 0)' <<< "$key_response"); then
+        error "Failed to get the node Secret Key from panel"
+    fi
+
+    echo -e "${GRAY}  ${ARROW}${NC} Checking existing nodes"
+    local nodes_response existing_nodes
+    nodes_response=$(make_panel_api_request GET "/api/nodes")
+    existing_nodes=$(jq -c --arg name "$NODE_NAME" --arg address "$SELFSTEAL_DOMAIN" \
+        '[.response[] | select(.name == $name or .address == $address)]' <<< "$nodes_response") ||
+        error "Failed to read the node list from panel"
+
+    if jq -e --arg name "$NODE_NAME" --arg address "$SELFSTEAL_DOMAIN" \
+        'length == 1 and .[0].name == $name and .[0].address == $address' <<< "$existing_nodes" > /dev/null; then
+        local mismatches
+        mismatches=$(jq -r --arg profile_uuid "$STEALCONFIG_UUID" --arg inbound_uuid "$STEALCONFIG_INBOUND_UUID" '
+            .[0] | [
+                (select(.port != 2222) | "port (expected 2222)"),
+                (select(.configProfile.activeConfigProfileUuid != $profile_uuid) | "active profile (expected StealConfig)"),
+                (select([(.configProfile.activeInbounds // [])[].uuid] != [$inbound_uuid]) | "active inbounds (expected the installer inbound)")
+            ] | join(", ")
+        ' <<< "$existing_nodes")
+        if [ -n "$mismatches" ]; then
+            error "Existing node '$NODE_NAME' has incompatible settings: $mismatches"
+        fi
+
+        NODE_UUID=$(jq -r '.[0].uuid' <<< "$existing_nodes")
+        echo -e "${GRAY}  ${ARROW}${NC} Node already exists in panel, reusing it"
+        echo -e "${GREEN}${CHECK}${NC} Node created"
+        return 0
+    elif jq -e 'length > 0' <<< "$existing_nodes" > /dev/null; then
+        error "Node name '$NODE_NAME' or address $SELFSTEAL_DOMAIN is already used by another node in panel"
+    fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Sending request to panel"
     local node_data
@@ -2340,7 +2105,6 @@ create_node_in_panel() {
             trafficLimitBytes: 0,
             notifyPercent: 0,
             trafficResetDay: 1,
-            excludedInbounds: [],
             countryCode: "XX",
             consumptionMultiplier: 1.0
         }')
@@ -2349,47 +2113,10 @@ create_node_in_panel() {
     node_response=$(make_panel_api_request POST "/api/nodes" "$node_data")
 
     NODE_UUID=$(echo "$node_response" | jq -r '.response.uuid')
-
     if [ -z "$NODE_UUID" ] || [ "$NODE_UUID" = "null" ]; then
-        local error_code
-        error_code=$(echo "$node_response" | jq -r '.errorCode // empty')
-        if [ "$error_code" = "A033" ]; then
-            local nodes_response
-            nodes_response=$(make_panel_api_request GET "/api/nodes")
-            NODE_UUID=$(echo "$nodes_response" | jq -r --arg name "$NODE_NAME" '.response[] | select(.name == $name) | .uuid')
-            if [ -z "$NODE_UUID" ] || [ "$NODE_UUID" = "null" ]; then
-                echo -e "${RED}${CROSS}${NC} Failed to find existing node '$NODE_NAME'"
-                exit 1
-            fi
-            echo -e "${GREEN}${CHECK}${NC} Node created"
-        else
-            echo -e "${RED}${CROSS}${NC} Failed to create node: $node_response"
-            exit 1
-        fi
-    else
-        echo -e "${GREEN}${CHECK}${NC} Node created"
+        error "Failed to create node: $node_response"
     fi
-    echo
-    echo -e "${CYAN}Enter the node's Secret Key from the panel and press \"Enter\" twice:${NC}"
-    CERTIFICATE=""
-    while IFS= read -r line; do
-        if [ -z "$line" ]; then
-            if [ -n "$CERTIFICATE" ]; then
-                break
-            fi
-        else
-            CERTIFICATE="$CERTIFICATE$line"
-        fi
-    done
-
-    echo -ne "${YELLOW}Are you sure the Secret Key is correct? (y/n): ${NC}"
-    read confirm
-    confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
-
-    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-        echo -e "${RED}${CROSS}${NC} Installation aborted by user"
-        exit 1
-    fi
+    echo -e "${GREEN}${CHECK}${NC} Node created"
 }
 
 create_node_host_in_panel() {
@@ -2400,6 +2127,7 @@ create_node_host_in_panel() {
     local existing_uuid
     existing_uuid=$(echo "$hosts_response" | jq -r --arg addr "$SELFSTEAL_DOMAIN" '(.response // [])[] | select(.address == $addr) | .uuid' | head -n 1)
     if [ -n "$existing_uuid" ] && [ "$existing_uuid" != "null" ]; then
+        echo -e "${GRAY}  ${ARROW}${NC} Host already exists in panel, keeping it"
         echo -e "${GREEN}${CHECK}${NC} Host created"
         return 0
     fi
@@ -2417,7 +2145,6 @@ create_node_host_in_panel() {
             port: 443,
             sni: $address,
             fingerprint: "firefox",
-            allowInsecure: false,
             isDisabled: false,
             inbound: {
                 configProfileUuid: $profile_uuid,
@@ -2479,28 +2206,25 @@ update_stealconfig_servernames_for_node() {
 create_node() {
     mkdir -p /opt/remnanode && cd /opt/remnanode
 
-    check_domain "$SELFSTEAL_DOMAIN" true false
-    local domain_check_result=$?
-    if [ $domain_check_result -eq 2 ]; then
-        echo -e "${RED}Installation aborted by user${NC}"
-        exit 1
+    if ! check_domain "$SELFSTEAL_DOMAIN" true false; then
+        error "Installation aborted by user"
     fi
 
-    cat > .env-node <<EOL
+    (
+        umask 077
+        cat > .env-node <<EOL
 ### APP ###
 NODE_PORT=2222
 
 ### XRAY ###
-SECRET_KEY=$(echo -e "$CERTIFICATE" | sed 's/\\n$//')
+SECRET_KEY=$CERTIFICATE
 EOL
-
-    local SELFSTEAL_BASE_DOMAIN=$(extract_domain "$SELFSTEAL_DOMAIN")
-    declare -A unique_domains
-    unique_domains["$SELFSTEAL_BASE_DOMAIN"]=1
+    ) || error "Failed to write .env-node"
+    chmod 600 .env-node
 
     declare -A domains_to_check
     domains_to_check["$SELFSTEAL_DOMAIN"]=1
-    handle_certificates domains_to_check "$CERT_METHOD" "$LETSENCRYPT_EMAIL" "/opt/remnanode"
+    handle_certificates domains_to_check "/opt/remnanode"
 
     NODE_CERT_DOMAIN=$(extract_domain "$SELFSTEAL_DOMAIN")
 
@@ -2607,8 +2331,9 @@ server {
 EOL
 
     echo -e "${GRAY}  ${ARROW}${NC} Allowing panel IP to node port"
-    ufw allow from $PANEL_IP to any port 2222 > /dev/null 2>&1
-    ufw reload > /dev/null 2>&1
+    if ! ufw allow from "$PANEL_IP" to any port 2222 > /dev/null 2>&1; then
+        error "Failed to allow the panel IP in UFW"
+    fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Launching node services"
     sleep 3
@@ -2693,6 +2418,34 @@ list_nodes_from_panel() {
     echo -e "${GREEN}${CHECK}${NC} Found $NODE_COUNT node(s)"
 }
 
+find_node_in_panel() {
+    echo -e "${CYAN}${INFO}${NC} Looking up this node in panel..."
+
+    echo -e "${GRAY}  ${ARROW}${NC} Sending request to panel"
+    local nodes_response matches
+    nodes_response=$(make_panel_api_request GET "/api/nodes")
+    matches=$(jq -c --arg addr "$SELFSTEAL_DOMAIN" '[.response[] | select(.address == $addr)]' <<< "$nodes_response") ||
+        error "Failed to read the node list from panel"
+
+    DELETE_NODE_UUID=""
+    DELETE_NODE_NAME="$SELFSTEAL_DOMAIN"
+    DELETE_NODE_ADDRESS="$SELFSTEAL_DOMAIN"
+
+    case "$(jq 'length' <<< "$matches")" in
+        0)
+            echo -e "${YELLOW}${WARNING}${NC} Node $SELFSTEAL_DOMAIN not found in panel, only this server will be cleaned up"
+            ;;
+        1)
+            DELETE_NODE_UUID=$(jq -r '.[0].uuid' <<< "$matches")
+            DELETE_NODE_NAME=$(jq -r '.[0].name' <<< "$matches")
+            echo -e "${GREEN}${CHECK}${NC} Node found"
+            ;;
+        *)
+            error "Several nodes in panel use the address $SELFSTEAL_DOMAIN, remove the extra ones in the panel first"
+            ;;
+    esac
+}
+
 select_node_to_delete() {
     echo
     echo -e "${CYAN}Available nodes:${NC}"
@@ -2746,14 +2499,8 @@ delete_node_host_from_panel() {
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Deleting host"
-    local delete_response
-    delete_response=$(make_panel_api_request DELETE "/api/hosts/$host_uuid")
-
-    if echo "$delete_response" | jq -e '.response.isDeleted' > /dev/null 2>&1; then
-        echo -e "${GREEN}${CHECK}${NC} Host removed"
-    else
-        echo -e "${YELLOW}${WARNING}${NC} Host delete response unexpected: $delete_response"
-    fi
+    make_panel_api_request DELETE "/api/hosts/$host_uuid" > /dev/null
+    echo -e "${GREEN}${CHECK}${NC} Host removed"
 }
 
 remove_domain_from_stealconfig() {
@@ -2810,15 +2557,8 @@ delete_node_from_panel() {
     echo -e "${CYAN}${INFO}${NC} Deleting node from panel..."
 
     echo -e "${GRAY}  ${ARROW}${NC} Sending delete request"
-    local delete_response
-    delete_response=$(make_panel_api_request DELETE "/api/nodes/$DELETE_NODE_UUID")
-
-    if echo "$delete_response" | jq -e '.response.isDeleted' > /dev/null 2>&1; then
-        echo -e "${GREEN}${CHECK}${NC} Node deleted from panel"
-    else
-        echo -e "${RED}${CROSS}${NC} Failed to delete node: $delete_response"
-        exit 1
-    fi
+    make_panel_api_request DELETE "/api/nodes/$DELETE_NODE_UUID" > /dev/null
+    echo -e "${GREEN}${CHECK}${NC} Node deleted from panel"
 }
 
 cleanup_node_server() {
@@ -2835,7 +2575,6 @@ cleanup_node_server() {
     echo -e "${GRAY}  ${ARROW}${NC} Removing UFW rules"
     ufw delete allow from "$PANEL_IP" to any port 2222 > /dev/null 2>&1 || true
     ufw delete allow 443/tcp > /dev/null 2>&1 || true
-    ufw reload > /dev/null 2>&1 || true
 
     echo -e "${GREEN}${CHECK}${NC} Server cleanup complete"
 }
@@ -2848,12 +2587,21 @@ delete_node() {
     echo -e "${GREEN}===============${NC}"
     echo
 
-    list_nodes_from_panel
-    select_node_to_delete
+    # The node is matched by this server's own domain; the list is a fallback for installs without it.
+    if validate_domain "$SELFSTEAL_DOMAIN"; then
+        find_node_in_panel
+    else
+        list_nodes_from_panel
+        select_node_to_delete
+    fi
 
     echo
-    echo -e "${YELLOW}${WARNING}${NC} You are about to delete node: ${WHITE}$DELETE_NODE_NAME${NC} ${GRAY}($DELETE_NODE_ADDRESS)${NC}"
-    echo -e "${RED}This will remove the node from the panel and clean up this server.${NC}"
+    if [ -n "$DELETE_NODE_UUID" ]; then
+        echo -e "${YELLOW}${WARNING}${NC} You are about to delete node: ${WHITE}$DELETE_NODE_NAME${NC} ${GRAY}($DELETE_NODE_ADDRESS)${NC}"
+        echo -e "${RED}This will remove the node from the panel and clean up this server.${NC}"
+    else
+        echo -e "${YELLOW}${WARNING}${NC} You are about to clean up this server: ${WHITE}$DELETE_NODE_ADDRESS${NC}"
+    fi
     echo
     echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
     read -r confirm
@@ -2864,16 +2612,18 @@ delete_node() {
         exit 0
     fi
 
-    echo
-    echo -e "${GREEN}Removing from panel${NC}"
-    echo -e "${GREEN}===================${NC}"
-    echo
+    if [ -n "$DELETE_NODE_UUID" ]; then
+        echo
+        echo -e "${GREEN}Removing from panel${NC}"
+        echo -e "${GREEN}===================${NC}"
+        echo
 
-    delete_node_host_from_panel
-    echo
-    remove_domain_from_stealconfig
-    echo
-    delete_node_from_panel
+        delete_node_host_from_panel
+        echo
+        remove_domain_from_stealconfig
+        echo
+        delete_node_from_panel
+    fi
 
     echo
     echo -e "${GREEN}Cleaning up server${NC}"
@@ -2896,10 +2646,7 @@ delete_node() {
 install_panel() {
     set -e
 
-    INSTALL_DIR="/opt"
-    APP_NAME="remnawave"
-    APP_DIR="$INSTALL_DIR/$APP_NAME"
-    ENV_FILE="$APP_DIR/.env"
+    APP_DIR="/opt/remnawave"
 
     echo
     echo -e "${GREEN}Installing packages${NC}"
@@ -2947,9 +2694,7 @@ install_panel() {
 install_node() {
     set -e
 
-    INSTALL_DIR="/opt"
-    APP_NAME="remnanode"
-    APP_DIR="$INSTALL_DIR/$APP_NAME"
+    APP_DIR="/opt/remnanode"
 
     echo
     echo -e "${GREEN}Installing packages${NC}"
@@ -3029,6 +2774,12 @@ main() {
     
     case $INSTALL_TYPE in
         1)
+            if [ -e /opt/remnawave ]; then
+                echo
+                echo -e "${RED}${CROSS}${NC} /opt/remnawave already exists: the panel is installed or a previous installation did not finish"
+                exit 1
+            fi
+
             echo
             echo -e "${PURPLE}===================${NC}"
             echo -e "${WHITE}Panel Installation${NC}"
@@ -3056,10 +2807,10 @@ main() {
             echo -e "${WHITE}Node Installation${NC}"
             echo -e "${PURPLE}==================${NC}"
             echo
-            input_node_panel_domain
             input_panel_ip
+            input_node_panel_domain
             input_node_api_token
-            input_node_selfsteal_domain
+            input_selfsteal_domain
             input_node_name
             input_node_host_remark
             input_cloudflare_email
