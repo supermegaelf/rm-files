@@ -1,8 +1,8 @@
 #!/bin/bash
 
-#============================
-# REMNAWAVE XHTTP YA CDN NODE SETUP
-#============================
+#=============================
+# REMNAWAVE XHTTP YA CDN NODE
+#=============================
 
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'

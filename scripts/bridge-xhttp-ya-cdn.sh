@@ -1,8 +1,8 @@
 #!/bin/bash
 
-#========================
+#===============================
 # REMNAWAVE XHTTP YA CDN BRIDGE
-#========================
+#===============================
 
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
@@ -96,9 +96,9 @@ show_main_menu() {
     [ -s "$CREDS_FILE" ] && BRIDGE_CONFIGURED=true
 
     echo
-    echo -e "${PURPLE}=======================${NC}"
+    echo -e "${PURPLE}==============================${NC}"
     echo -e "${WHITE}REMNAWAVE XHTTP YA CDN BRIDGE${NC}"
-    echo -e "${PURPLE}=======================${NC}"
+    echo -e "${PURPLE}==============================${NC}"
     echo
     echo -e "${CYAN}Please select an option:${NC}"
     echo
