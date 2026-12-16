@@ -1288,7 +1288,7 @@ print_node_command() {
     echo -e "${YELLOW}${WARNING}${NC} Action required"
     echo -e "${CYAN}On $ip node ($domain), run:${NC}"
     echo
-    echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/${BRIDGE_XHTTP_REF:-main}/scripts/bridge-xhttp-ya-cdn-node.sh)${arguments}${NC}"
+    echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/main/scripts/bridge-xhttp-ya-cdn-node.sh)${arguments}${NC}"
 }
 
 check_exit_https() {
@@ -1962,7 +1962,6 @@ main() {
         error "Failed to open the terminal for input"
     fi
     check_root
-    [[ "${BRIDGE_XHTTP_REF:-main}" =~ ^[a-zA-Z0-9._/-]+$ ]] || error "Invalid script ref"
     umask 077
     prepare_error_log
     exec 9>"$DIR_BRIDGE/lock" || error "Failed to open the bridge lock file"
