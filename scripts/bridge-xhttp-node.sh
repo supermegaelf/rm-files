@@ -148,8 +148,7 @@ generate_nginx_config() {
     cat <<EOF
 
 server {
-    listen 443 ssl;
-    http2 on;
+    listen 443 ssl http2;
     server_name $domain;
 
     ssl_certificate $cert_path/fullchain.pem;
@@ -157,7 +156,6 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
 
     root /var/www/html;
-    index index.html;
 
     location ^~ /api/v1/stream/ {
         allow $bridge_ip;
