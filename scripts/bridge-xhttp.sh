@@ -81,13 +81,19 @@ check_root() {
     fi
 }
 
+check_bridge_https_port() {
+    local listeners
+    listeners=$(ss -H -ltn 'sport = :443') || error "Failed to check bridge port 443"
+    [ -z "$listeners" ] || error "Bridge port 443 is already in use"
+}
+
 #=====================
 # MAIN MENU FUNCTIONS
 #=====================
 
 show_main_menu() {
-    HAPROXY_INSTALLED=false
-    [ -s "$CREDS_FILE" ] && HAPROXY_INSTALLED=true
+    BRIDGE_CONFIGURED=false
+    [ -s "$CREDS_FILE" ] && BRIDGE_CONFIGURED=true
 
     echo
     echo -e "${PURPLE}=======================${NC}"
@@ -96,7 +102,7 @@ show_main_menu() {
     echo
     echo -e "${CYAN}Please select an option:${NC}"
     echo
-    if [ "$HAPROXY_INSTALLED" = true ]; then
+    if [ "$BRIDGE_CONFIGURED" = true ]; then
         if [ ! -f "$BRIDGE_REMOVAL_FILE" ]; then
             echo -e "${GREEN}1.${NC} Add node"
             echo -e "${RED}2.${NC} Remove node"
@@ -185,10 +191,6 @@ install_system_packages() {
     echo -e "${GRAY}  ${ARROW}${NC} Installing essential packages"
     apt-get install -y ca-certificates curl jq ufw certbot python3-certbot-dns-cloudflare \
         >&2 || error "Failed to install required packages"
-    if [ ! -f "$DIR_BRIDGE/haproxy.before" ] && ! command -v haproxy >/dev/null 2>&1; then
-        touch "$DIR_BRIDGE/haproxy.owned" || error "Failed to record HAProxy state"
-        apt-get install -y haproxy >&2 || error "Failed to install HAProxy"
-    fi
     if ! command -v docker > /dev/null 2>&1; then
         local distro codename
         distro=$(. /etc/os-release && printf '%s' "$ID")
@@ -205,19 +207,6 @@ install_system_packages() {
     fi
     systemctl enable --now docker >&2 && docker compose version >&2 ||
         error "Docker Compose is not available"
-    if [ ! -f "$DIR_BRIDGE/haproxy.before" ]; then
-        if [ ! -f "$DIR_BRIDGE/haproxy.owned" ]; then
-            if systemctl is-active --quiet haproxy; then
-                touch "$DIR_BRIDGE/haproxy.active" || error "Failed to save HAProxy state"
-            fi
-            if systemctl is-enabled --quiet haproxy; then
-                touch "$DIR_BRIDGE/haproxy.enabled" || error "Failed to save HAProxy state"
-            fi
-        fi
-        replace_haproxy_config /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.before" ||
-            error "Failed to save HAProxy configuration"
-    fi
-
     echo -e "${GRAY}  ${ARROW}${NC} Configuring UFW firewall"
     configure_bridge_firewall
     echo -e "${GREEN}${CHECK}${NC} System packages configured"
@@ -315,6 +304,7 @@ input_bridge_settings() {
         [ ! -e /opt/remnanode/nginx.conf ] &&
         [ ! -e /etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge ] ||
         error "An existing Remnawave node or renewal hook is already configured on this server"
+    check_bridge_https_port
     input_panel_url
     read_input PANEL_IP "Panel IP address: "
     validate_ip "$PANEL_IP" || error "Invalid panel IP"
@@ -660,7 +650,7 @@ generate_xray_config() {
             ]
           else
             .inbounds = [$routes[] | inbound(.inbound;.port;{
-                network:"ws",security:"none",wsSettings:{path:.path}
+                network:"xhttp",security:"none",xhttpSettings:{path:.path,mode:"auto"}
             })] |
             .outbounds += [$routes[] | {tag:.outbound,protocol:"vless",
                 settings:{vnext:[{address:.ip,port:443,users:[{id:$user,encryption:"none"}]}]},
@@ -693,31 +683,26 @@ generate_bridge_nginx() {
     route_rows=$(jq -er 'select(type == "array" and length > 0) | .[] | [.path,.port] | @tsv' <<< "$routes") ||
         return 1
 
-    cat <<'EOF' || return 1
-map $http_upgrade $connection_upgrade {
-    default upgrade;
-    "" close;
-}
-EOF
     cat <<EOF || return 1
-
 server {
-    listen 127.0.0.1:8443 ssl;
+    listen 443 ssl http2;
     server_name $BRIDGE_DOMAIN;
     ssl_certificate /etc/nginx/ssl/$CERT_DOMAIN/fullchain.pem;
     ssl_certificate_key /etc/nginx/ssl/$CERT_DOMAIN/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
+    root /var/www/html;
 EOF
     while IFS=$'\t' read -r path port; do
         cat <<EOF || return 1
 
-    location = $path {
+    location ^~ $path {
         proxy_pass http://127.0.0.1:$port;
         proxy_http_version 1.1;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection \$connection_upgrade;
         proxy_set_header Host \$host;
+        proxy_set_header Connection "";
+        proxy_request_buffering off;
         proxy_buffering off;
+        client_max_body_size 16m;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }
@@ -726,7 +711,7 @@ EOF
     cat <<'EOF'
 
     location / {
-        return 404;
+        try_files $uri $uri/ =404;
     }
 }
 EOF
@@ -922,92 +907,6 @@ cd /opt/remnanode &&
 EOF
     chmod 750 /etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-bridge
 }
-
-#===================
-# HAPROXY FUNCTIONS
-#===================
-
-replace_haproxy_config() {
-    local source="$1"
-    local target="$2"
-    local metadata="$source"
-    local temporary
-
-    target=$(readlink -f -- "$target") || return 1
-    [ ! -f "$target" ] || metadata="$target"
-    temporary=$(mktemp "$target.tmp.XXXXXX") || return 1
-    if cat -- "$source" > "$temporary" &&
-        cp --attributes-only --preserve=mode,ownership -- "$metadata" "$temporary" &&
-        mv -fT -- "$temporary" "$target"; then
-        return 0
-    fi
-
-    rm -f -- "$temporary"
-    return 1
-}
-
-generate_haproxy_config() {
-    local source="$DIR_BRIDGE/haproxy.before"
-    if ! cmp -s /etc/haproxy/haproxy.cfg "$source" && ! cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.next"; then
-        error "HAProxy configuration changed since setup"
-    fi
-    if ! grep -Eq '^frontend[[:space:]]+main_front([[:space:]]|$)' "$source"; then
-        [ -f "$DIR_BRIDGE/haproxy.owned" ] || error "Expected the frontend generated by bridge.sh"
-        source="$DIR_BRIDGE/haproxy.base"
-        cat > "$source" <<'EOF' || return 1
-global
-    log /dev/log local0
-    maxconn 50000
-
-defaults
-    log global
-    mode tcp
-    timeout connect 5s
-    timeout client 30s
-    timeout server 30s
-
-frontend main_front
-    bind *:443
-    tcp-request inspect-delay 5s
-    tcp-request content set-var(sess.ssl_sni) req.ssl_sni
-    tcp-request content accept if { req_ssl_hello_type 1 }
-EOF
-    fi
-    if grep -Fq "$BRIDGE_DOMAIN" "$source" || grep -Eq '^backend[[:space:]]+xhttp_bridge_backend([[:space:]]|$)' "$source"; then
-        error "HAProxy already contains this SNI or backend"
-    fi
-    awk -v domain="$BRIDGE_DOMAIN" '
-        /^frontend[[:space:]]+main_front([[:space:]]|$)/ { front=1 }
-        { print }
-        front && /tcp-request content accept if/ {
-            print "    use_backend xhttp_bridge_backend if { req.ssl_sni -i " domain " }"
-            front=0
-            routes++
-        }
-        END { if (routes != 1) exit 1 }
-    ' "$source" > "$DIR_BRIDGE/haproxy.next" || return 1
-    cat >> "$DIR_BRIDGE/haproxy.next" <<'EOF' || return 1
-
-backend xhttp_bridge_backend
-    timeout tunnel 1h
-    server nginx_bridge 127.0.0.1:8443
-EOF
-    echo -e "${GRAY}  ${ARROW}${NC} Validating configuration"
-    haproxy -c -f "$DIR_BRIDGE/haproxy.next" >&2 &&
-        replace_haproxy_config "$DIR_BRIDGE/haproxy.next" /etc/haproxy/haproxy.cfg
-}
-
-reload_haproxy() {
-    if systemctl is-active --quiet haproxy; then
-        systemctl reload haproxy
-    else
-        systemctl enable --now haproxy
-    fi
-} >&2
-
-#==================
-# PANEL OPERATIONS
-#==================
 
 snapshot_exit() {
     local dir="$1"
@@ -1252,7 +1151,7 @@ build_bridge_host() {
         --arg inbound "$inbound_uuid" --arg address "$BRIDGE_IP" --arg domain "$BRIDGE_DOMAIN" --arg path "$path" '
         . + {inbound:{configProfileUuid:$profile,configProfileInboundUuid:$inbound},
              address:$address,port:443,sni:$domain,host:$domain,path:$path,
-             alpn:"http/1.1",securityLayer:"TLS",overrideSniFromAddress:false,keepSniBlank:false}
+             alpn:"h2",securityLayer:"TLS",overrideSniFromAddress:false,keepSniBlank:false}
     ' "$dir/host.json"
 }
 
@@ -1500,26 +1399,27 @@ check_xhttp_exit() (
 
 check_bridge_routes() {
     local routes="$1"
-    local paths path code attempt max_attempts=5
+    local paths path padding session response attempt max_attempts=5
     paths=$(jq -er '[.[].path] | join("\n")' <<< "$routes") || return 1
+    printf -v padding '%0256d' 0
 
     while IFS= read -r path; do
         [ -n "$path" ] || continue
         for ((attempt=1; attempt<=max_attempts; attempt++)); do
-            # The idle connection can close or time out after the HTTP 101 response.
-            code=$(curl -4 --noproxy '*' -sS --http1.1 --connect-timeout 2 --max-time 3 \
+            # A packet-up POST exercises the session subpath and XHTTP handler without a user UUID.
+            read -r session < /proc/sys/kernel/random/uuid || return 1
+            response=$(curl -4 --noproxy '*' -sS --http2 --connect-timeout 2 --max-time 3 \
                 --resolve "$BRIDGE_DOMAIN:443:127.0.0.1" \
-                -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-                -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
-                -o /dev/null -w '%{http_code}' "https://$BRIDGE_DOMAIN$path" || true)
-            [ "$code" = 101 ] && break
+                --referer "https://$BRIDGE_DOMAIN$path?x_padding=$padding" \
+                --data-binary 'probe' -o /dev/null -w '%{http_version} %{http_code}' \
+                "https://$BRIDGE_DOMAIN$path$session/0") && [ "$response" = '2 200' ] && break
             if [ "$attempt" -lt "$max_attempts" ]; then
-                echo -e "${GRAY}  ${ARROW}${NC} Retrying WebSocket upgrade for $path in 2 seconds"
+                echo -e "${GRAY}  ${ARROW}${NC} Retrying XHTTP check for $path in 2 seconds"
                 sleep 2
             fi
         done
-        if [ "$code" != 101 ]; then
-            printf 'WebSocket upgrade failed for %s (HTTP %s)\n' "$path" "${code:-unknown}" >&2
+        if [ "$attempt" -gt "$max_attempts" ]; then
+            printf 'XHTTP check failed for %s (HTTP version and status: %s)\n' "$path" "${response:-unknown}" >&2
             return 1
         fi
     done <<< "$paths"
@@ -1542,6 +1442,16 @@ check_pending_node_changes() {
 setup_exit() {
     local dir="$DIR_BRIDGE/nodes/$NODE_DOMAIN"
     local operation="${1:-Preparing XHTTP bridge}"
+    local running_nginx=""
+
+    if [ -f "$DIR_BRIDGE/containers.owned" ] && [ -f /opt/remnanode/docker-compose.yml ]; then
+        running_nginx=$(cd /opt/remnanode && docker compose ps --status running --services remnawave-nginx) ||
+            error "Failed to check bridge Nginx"
+    fi
+    if [ "$running_nginx" != remnawave-nginx ]; then
+        check_bridge_https_port
+    fi
+
     echo -e "${CYAN}${INFO}${NC} ${operation}..."
     if [ ! -s "$dir/node.json" ]; then
         check_exit_https "$NODE_DOMAIN" "$NODE_IP" || error "The direct node HTTPS check failed"
@@ -1590,8 +1500,8 @@ setup_exit() {
     fi
     wait_for_inbound "$(read_state "$DIR_BRIDGE/bridge-node")" "$bridge_inbound" ||
         error "The panel cannot reach the bridge inbound"
-    echo -e "${GRAY}  ${ARROW}${NC} Checking WebSocket routes through HAProxy"
-    check_bridge_routes "$routes" || error "The bridge WebSocket check failed"
+    echo -e "${GRAY}  ${ARROW}${NC} Checking XHTTP routes through Nginx"
+    check_bridge_routes "$routes" || error "The bridge XHTTP check failed"
     rm -f -- "$DIR_BRIDGE/nginx.pending" || error "Failed to confirm the Nginx update"
 
     echo -e "${GREEN}${CHECK}${NC} XHTTP bridge prepared"
@@ -1630,6 +1540,7 @@ setup_exit() {
 }
 
 install_bridge() {
+    check_bridge_https_port
     input_cloudflare_credentials || error "Failed to read Cloudflare credentials"
 
     echo
@@ -1639,16 +1550,7 @@ install_bridge() {
     install_system_packages
     configure_certificate || error "Failed to prepare the bridge certificate"
     configure_renewal || error "Failed to configure certificate renewal"
-    echo
-    echo -e "${GREEN}Configuring bridge${NC}"
-    echo -e "${GREEN}==================${NC}"
-    echo
-    echo -e "${CYAN}${INFO}${NC} Configuring HAProxy..."
-    echo -e "${GRAY}  ${ARROW}${NC} Writing configuration"
-    generate_haproxy_config || error "HAProxy configuration validation failed"
-    echo -e "${GRAY}  ${ARROW}${NC} Enabling and starting HAProxy"
-    reload_haproxy && touch "$DIR_BRIDGE/haproxy.ready" || error "Failed to start HAProxy"
-    echo -e "${GREEN}${CHECK}${NC} HAProxy configured"
+    touch "$DIR_BRIDGE/bridge.ready" || error "Failed to save bridge preparation state"
     echo
     echo -e "${GREEN}Updating panel${NC}"
     echo -e "${GREEN}==============${NC}"
@@ -1673,7 +1575,7 @@ add_node() {
     echo -e "${CYAN}Bridge IP: ${WHITE}${BRIDGE_IP}${NC}"
     check_pending_node_changes "$DIR_BRIDGE/nodes/$NODE_DOMAIN"
     check_exit_setup_state
-    if [ ! -f "$DIR_BRIDGE/haproxy.ready" ]; then
+    if [ ! -f "$DIR_BRIDGE/bridge.ready" ]; then
         install_bridge
         return
     fi
@@ -1862,7 +1764,6 @@ remove_node() {
     verify_configured_bridge_hosts
     local routes profile block_title="Updating bridge"
     if [ "${#directories[@]}" -eq 1 ]; then
-        verify_haproxy_removal
         block_title="Restoring node in panel"
     fi
     restore_exit "$dir" "$block_title" || error "Node restoration did not complete"
@@ -1887,8 +1788,8 @@ remove_node() {
         error "Failed to update the remaining routes"
     echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
     reload_bridge_nginx || error "Failed to reload Nginx"
-    echo -e "${GRAY}  ${ARROW}${NC} Checking remaining WebSocket routes through HAProxy"
-    check_bridge_routes "$routes" || error "A remaining bridge WebSocket route did not respond"
+    echo -e "${GRAY}  ${ARROW}${NC} Checking remaining XHTTP routes through Nginx"
+    check_bridge_routes "$routes" || error "A remaining bridge XHTTP route did not respond"
     rm -f -- "$DIR_BRIDGE/nginx.pending" || error "Failed to confirm the Nginx update"
     rm -f -- "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove the bridge error log"
@@ -1939,18 +1840,6 @@ restore_bridge_firewall() {
         error "Failed to remove the HTTPS firewall rule"
 }
 
-verify_haproxy_removal() {
-    if [ ! -f "$DIR_BRIDGE/haproxy.before" ] || [ -f "$DIR_BRIDGE/haproxy.restored" ]; then
-        return 0
-    fi
-    if [ -f "$DIR_BRIDGE/haproxy.owned" ] && ! command -v haproxy >/dev/null 2>&1; then
-        return 0
-    fi
-    cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.next" ||
-        cmp -s /etc/haproxy/haproxy.cfg "$DIR_BRIDGE/haproxy.before" ||
-        error "HAProxy configuration changed since setup"
-}
-
 verify_configured_bridge_hosts() {
     local profile routes
     profile=$(read_panel_object_id /api/config-profiles "$DIR_BRIDGE/bridge-profile") ||
@@ -1964,7 +1853,6 @@ verify_configured_bridge_hosts() {
 
 remove_bridge_services() {
     local profile hosts file dir conflict
-    verify_haproxy_removal
     profile=$(read_panel_object_id /api/config-profiles "$DIR_BRIDGE/bridge-profile") ||
         error "Failed to read the bridge profile"
     if [ -n "$profile" ]; then
@@ -1990,32 +1878,6 @@ remove_bridge_services() {
         delete_object /api/internal-squads "$DIR_BRIDGE/backend-squad" ||
         error "Failed to remove objects created by the bridge"
 
-    echo -e "${CYAN}${INFO}${NC} Stopping HAProxy..."
-    echo -e "${GRAY}  ${ARROW}${NC} Stopping service"
-    if { [ -f "$DIR_BRIDGE/haproxy.before" ] || [ -f "$DIR_BRIDGE/haproxy.owned" ]; } &&
-        [ ! -f "$DIR_BRIDGE/haproxy.restored" ]; then
-        if [ -f "$DIR_BRIDGE/haproxy.owned" ] && ! command -v haproxy >/dev/null 2>&1; then
-            echo -e "${GRAY}  ${ARROW}${NC} HAProxy package already removed"
-        elif [ -f "$DIR_BRIDGE/haproxy.owned" ]; then
-            systemctl disable --now haproxy >&2 || error "Failed to stop and disable HAProxy"
-            apt-get -o DPkg::Lock::Timeout=120 purge -y haproxy >&2 || error "Failed to purge HAProxy"
-        else
-            haproxy -c -f "$DIR_BRIDGE/haproxy.before" >&2 &&
-                replace_haproxy_config "$DIR_BRIDGE/haproxy.before" /etc/haproxy/haproxy.cfg ||
-                error "Failed to restore HAProxy configuration"
-            if [ -f "$DIR_BRIDGE/haproxy.active" ]; then
-                reload_haproxy || error "Failed to reload HAProxy"
-            else
-                systemctl stop haproxy >&2 || error "Failed to stop HAProxy"
-            fi
-            if [ ! -f "$DIR_BRIDGE/haproxy.enabled" ]; then
-                systemctl disable haproxy >&2 || error "Failed to restore HAProxy startup state"
-            fi
-        fi
-        touch "$DIR_BRIDGE/haproxy.restored" || error "Failed to save the restored HAProxy state"
-    fi
-    echo -e "${GREEN}${CHECK}${NC} HAProxy configuration restored"
-    echo
     echo -e "${CYAN}${INFO}${NC} Cleaning up files..."
     echo -e "${GRAY}  ${ARROW}${NC} Removing bridge files"
     if [ -f "$DIR_BRIDGE/containers.owned" ]; then
@@ -2038,7 +1900,7 @@ remove_bridge_services() {
         clear_exit_state "${file%/*}" || error "Failed to remove the restored node state"
     done
     rm -f -- "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
-        "$DIR_BRIDGE"/haproxy.{before,base,next,owned,active,enabled,ready,restored} "$DIR_BRIDGE"/nginx.{before,next,pending} \
+        "$DIR_BRIDGE/bridge.ready" "$DIR_BRIDGE"/nginx.{before,next,pending} \
         "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove bridge state"
     rm -f -- "$CREDS_FILE" "$BRIDGE_REMOVAL_FILE" || error "Failed to clear the bridge removal state"
@@ -2053,7 +1915,6 @@ remove_bridge_services() {
 remove_bridge() {
     local file dir
     local directories=()
-    verify_haproxy_removal
     verify_configured_bridge_hosts
     for file in "$DIR_BRIDGE"/nodes/*/route.json; do
         [ -f "$file" ] || continue
@@ -2095,6 +1956,9 @@ main() {
     prepare_error_log
     exec 9>"$DIR_BRIDGE/lock" || error "Failed to open the bridge lock file"
     flock -n 9 || error "Another bridge operation is running"
+    if [ -e "$DIR_BRIDGE/haproxy.before" ] || [ -e "$DIR_BRIDGE/haproxy.owned" ]; then
+        error "Legacy WebSocket bridge state found. Remove it with the original installer before setting up XHTTP"
+    fi
     restore_bridge_nginx || error "Failed to restore the previous Nginx configuration"
     trap 'finish_bridge_run "$?"' EXIT
     trap 'exit 130' INT
@@ -2103,7 +1967,7 @@ main() {
     show_main_menu
     read_input SETUP_TYPE "Enter your choice: "
 
-    if [ "$HAPROXY_INSTALLED" = true ]; then
+    if [ "$BRIDGE_CONFIGURED" = true ]; then
         if [ -f "$BRIDGE_REMOVAL_FILE" ] && [[ "$SETUP_TYPE" != 3 && "$SETUP_TYPE" != 4 ]]; then
             echo
             error "Bridge removal is pending. Please enter 3 or 4"
