@@ -687,9 +687,11 @@ generate_bridge_nginx() {
 server {
     listen 443 ssl http2;
     server_name $BRIDGE_DOMAIN;
+
     ssl_certificate /etc/nginx/ssl/$CERT_DOMAIN/fullchain.pem;
     ssl_certificate_key /etc/nginx/ssl/$CERT_DOMAIN/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
+
     root /var/www/html;
 EOF
     while IFS=$'\t' read -r path port; do
