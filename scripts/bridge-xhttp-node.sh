@@ -1,8 +1,8 @@
 #!/bin/bash
 
-#============================
-# REMNAWAVE XHTTP NODE SETUP
-#============================
+#======================
+# REMNAWAVE XHTTP NODE
+#======================
 
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
