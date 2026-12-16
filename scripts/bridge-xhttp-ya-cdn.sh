@@ -1371,6 +1371,7 @@ check_bridge_routes() {
 confirm_cdn_origin() {
     local dir="$1"
     local origin_ip="$2"
+    local finalize_bridge="${3:-false}"
     local domain="${dir##*/}"
     local cdn_ip confirm
     local prompt="Is the new origin active and the XHTTP connection working? (y/n): "
@@ -1395,6 +1396,10 @@ confirm_cdn_origin() {
     read_input confirm "$prompt" "$YELLOW"
     echo
     [[ "$confirm" = y || "$confirm" = Y ]] || return 1
+    if [ "$finalize_bridge" = true ]; then
+        echo -e "${CYAN}${INFO}${NC} Finalizing XHTTP bridge..."
+        echo -e "${GRAY}  ${ARROW}${NC} Checking CDN HTTPS response"
+    fi
     curl -4 --noproxy '*' -fsS --connect-timeout 5 --max-time 12 --resolve "cdn.$domain:443:$cdn_ip" \
         -o /dev/null "https://cdn.$domain/" || return 1
 }
@@ -1518,9 +1523,11 @@ setup_exit() {
     echo
     update_panel_host "$dir" "$bridge_inbound" || error "Failed to publish the bridge host"
     echo
-    confirm_cdn_origin "$dir" "$BRIDGE_IP" ||
+    confirm_cdn_origin "$dir" "$BRIDGE_IP" true ||
         error "CDN setup is pending. Run Add node to continue or Remove node to restore direct access"
+    echo -e "${GRAY}  ${ARROW}${NC} Saving active route"
     touch "$dir/active" || error "Failed to save the active bridge route"
+    echo -e "${GREEN}${CHECK}${NC} XHTTP bridge activated"
 }
 
 install_bridge() {
