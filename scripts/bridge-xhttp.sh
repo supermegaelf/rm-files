@@ -1089,7 +1089,7 @@ verify_bridge_profile_hosts() {
             host=$(jq -ce --arg uuid "$uuid" 'first(.[] | select(.uuid == $uuid))' <<< "$hosts") || return 1
             error_bound_host "$host" "bridge profile"
         fi
-        verify_saved_host "$dir" bridge || return 1
+        verify_saved_host "$dir" bridge-or-legacy || return 1
     done <<< "$uuids"
 
     for file in "$DIR_BRIDGE"/nodes/*/route.json; do
@@ -1151,7 +1151,12 @@ build_bridge_host() {
         --arg inbound "$inbound_uuid" --arg address "$BRIDGE_IP" --arg domain "$BRIDGE_DOMAIN" --arg path "$path" '
         . + {inbound:{configProfileUuid:$profile,configProfileInboundUuid:$inbound},
              address:$address,port:443,sni:$domain,host:$domain,path:$path,
-             alpn:"h2",securityLayer:"TLS",overrideSniFromAddress:false,keepSniBlank:false}
+             alpn:"h2",securityLayer:"TLS",overrideSniFromAddress:false,keepSniBlank:false,
+             mapper:{
+                 base64:[{op:"set",to:"mode",value:"packet-up"}],
+                 xrayJson:[{op:"set",to:"streamSettings.xhttpSettings.mode",value:"packet-up"}],
+                 mihomo:[{op:"set",to:"xhttp-opts.mode",value:"packet-up"}]
+             }}
     ' "$dir/host.json"
 }
 
@@ -1220,11 +1225,13 @@ verify_saved_host() {
             {uuid, address, port, inbound: (.inbound | {configProfileUuid, configProfileInboundUuid}),
              sni: (.sni // ""), host: (.host // ""), path: (.path // ""), alpn: (.alpn // ""),
              securityLayer, overrideSniFromAddress: (.overrideSniFromAddress // false),
-             keepSniBlank: (.keepSniBlank // false)};
-        select((.remark // "" | test("cdn"; "i") | not) and (.mapper == null or .mapper == {})) |
+             keepSniBlank: (.keepSniBlank // false), mapper: (.mapper // {})};
+        select(.remark // "" | test("cdn"; "i") | not) |
         settings as $current |
-        ($expected != "bridge" and $current == ($original | settings)) or
-        ($expected != "original" and $bridge != null and $current == ($bridge | settings))
+        (($expected == "either" or $expected == "original") and $current == ($original | settings)) or
+        ($expected != "original" and $bridge != null and
+            (($bridge | settings) as $target |
+             $current == $target or ($expected != "bridge" and $current == ($target | .mapper = {}))))
     ' <<< "$current" > /dev/null || error "The saved host has changed or belongs to a CDN"
 }
 
@@ -1314,7 +1321,7 @@ restore_panel_host() {
     local dir="$1"
     local host
     verify_saved_host "$dir" || return 1
-    host=$(jq -ce 'del(
+    host=$(jq -ce '. + {mapper:{}} | del(
         (.overrideSniFromAddress | select(. == null)),
         (.keepSniBlank | select(. == null))
     )' "$dir/host.json") || return 1
