@@ -688,6 +688,13 @@ generate_bridge_nginx() {
     route_rows=$(jq -er 'select(type == "array" and length > 0) | .[] | [.domain,.port] | @tsv' <<< "$routes") ||
         return 1
 
+    cat <<'EOF' || return 1
+map $remote_addr $bridge_probe_upstream {
+    default "";
+    127.0.0.1 $upstream_addr;
+}
+EOF
+
     while IFS=$'\t' read -r domain port; do
         cat <<EOF || return 1
 server {
@@ -706,6 +713,7 @@ server {
 
     location ^~ /api/v1/stream {
         proxy_pass http://127.0.0.1:$port;
+        add_header X-Bridge-Upstream \$bridge_probe_upstream;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header Connection "";
@@ -918,16 +926,23 @@ EOF
 
 snapshot_exit() {
     local dir="$1"
-    local nodes hosts node host squads inbound_uuid profile_uuid
+    local nodes hosts node host squads count name inbound_uuid profile_uuid
     nodes=$(api_read /api/nodes) && hosts=$(api_read /api/hosts) &&
         squads=$(api_read /api/internal-squads) || error "Failed to fetch node, hosts or squads"
-    node=$(jq -ce --arg domain "$NODE_DOMAIN" '
-        [.[] | select(.address == $domain)] | select(length == 1) | .[0] |
-        select(.isConnected and (.name | test("^CDN-[1-9][0-9]*$"))) |
-        select(.configProfile.activeInbounds | length == 1) |
-        select(.configProfile.activeInbounds[0].tag == ("YA-" + .name)) |
-        select(.configProfile.activeInbounds[0].port == (9999 + (.name[4:] | tonumber)))
-    ' <<< "$nodes") || error "Expected one connected node installed by xhttp-ya-cdn-node.sh"
+    nodes=$(jq -ce --arg domain "$NODE_DOMAIN" 'arrays | map(select(.address == $domain))' <<< "$nodes") ||
+        error "Failed to match nodes by panel address"
+    count=$(jq -er 'length' <<< "$nodes") || error "Failed to count matching nodes"
+    [ "$count" -eq 1 ] || error "Expected one node with panel address $NODE_DOMAIN, found $count"
+    node=$(jq -ce '.[0]' <<< "$nodes") && name=$(jq -er '.name | strings | select(length > 0)' <<< "$node") ||
+        error "Could not read the node name for $NODE_DOMAIN"
+    [[ "$name" =~ ^CDN-[1-9][0-9]*$ ]] || error "Node $name has the wrong name for Yandex CDN setup: expected CDN-N"
+    jq -e '.isConnected == true' <<< "$node" > /dev/null || error "Node $name is not connected to the panel"
+    jq -e '.configProfile.activeInbounds | arrays | length == 1' <<< "$node" > /dev/null ||
+        error "Node $name must have exactly one active inbound"
+    jq -e '.configProfile.activeInbounds[0].tag == ("YA-" + .name)' <<< "$node" > /dev/null ||
+        error "Node $name must use inbound tag YA-$name"
+    jq -e '.configProfile.activeInbounds[0].port == (9999 + (.name[4:] | tonumber))' <<< "$node" > /dev/null ||
+        error "Node $name has the wrong Yandex CDN inbound port"
     inbound_uuid=$(jq -er '.configProfile.activeInbounds[0].uuid' <<< "$node") &&
         profile_uuid=$(jq -er '.configProfile.activeConfigProfileUuid' <<< "$node") ||
         error "Original CDN inbound not found"
@@ -979,10 +994,30 @@ ensure_exit_profile() {
     ' <<< "$profile"
 }
 
+load_bridge_name_suffix() {
+    local file="$DIR_BRIDGE/name-suffix"
+    local object
+    BRIDGE_NAME_SUFFIX=""
+    if [ -e "$file" ]; then
+        BRIDGE_NAME_SUFFIX=$(read_state "$file") &&
+            [[ "$BRIDGE_NAME_SUFFIX" =~ ^-[0-9]+-[0-9]+-[0-9]+-[0-9]+$ ]]
+        return $?
+    fi
+
+    for object in backend-squad backend-user bridge-profile bridge-node; do
+        if [ -s "$DIR_BRIDGE/$object" ] || [ -s "$DIR_BRIDGE/$object.request" ]; then
+            return 0
+        fi
+    done
+    validate_ip "$BRIDGE_IP" || return 1
+    BRIDGE_NAME_SUFFIX="-${BRIDGE_IP//./-}"
+    state_file "$file" "$BRIDGE_NAME_SUFFIX"
+}
+
 ensure_backend_user() {
     local inbound_uuid="$1"
-    local squad_name="Bridge-Ya-CDN"
-    local username="bridge_ya_cdn"
+    local squad_name="Bridge-Ya-CDN${BRIDGE_NAME_SUFFIX}"
+    local username="bridge_ya_cdn${BRIDGE_NAME_SUFFIX}"
     local body squad user_id user
 
     body=$(jq -cn --arg name "$squad_name" --arg inbound "$inbound_uuid" '{name:$name,inbounds:[$inbound]}') || return 1
@@ -1086,25 +1121,35 @@ update_bridge_profile() {
         body=$(jq -c --arg uuid "$profile" '{uuid:$uuid,config:.}' <<< "$config") || return 1
         api_write PATCH /api/config-profiles "$body"
     else
-        body=$(jq -c '{name:"Bridge-Ya-CDN",config:.}' <<< "$config") || return 1
+        body=$(jq -c --arg name "Bridge-Ya-CDN${BRIDGE_NAME_SUFFIX}" '{name:$name,config:.}' <<< "$config") || return 1
         create_object "$DIR_BRIDGE/bridge-profile" /api/config-profiles "$body" || return 1
         api_read "/api/config-profiles/$(read_state "$DIR_BRIDGE/bridge-profile")"
     fi
 }
 
+ensure_bridge_node() {
+    local profile="$1"
+    local uuid inbounds body
+    local name="RU-Bridge-Ya-CDN"
+    [ ! -s "$DIR_BRIDGE/bridge-node" ] || return 0
+    if [ -n "$BRIDGE_NAME_SUFFIX" ]; then
+        name="RU-Bridge-YA${BRIDGE_NAME_SUFFIX}"
+    fi
+    uuid=$(jq -er '.uuid' <<< "$profile") && inbounds=$(jq -ce '[.inbounds[].uuid] | select(length > 0)' <<< "$profile") || return 1
+    body=$(jq -cn \
+        --arg name "$name" --arg address "$BRIDGE_IP" --arg uuid "$uuid" --argjson inbounds "$inbounds" '
+        {name:$name,address:$address,port:2222,countryCode:"RU",
+         configProfile:{activeConfigProfileUuid:$uuid,activeInbounds:$inbounds}}
+    ') || return 1
+    create_object "$DIR_BRIDGE/bridge-node" /api/nodes "$body"
+}
+
 activate_bridge_inbounds() {
     local profile="$1"
-    local uuid inbounds
+    local uuid inbounds node_uuid
     uuid=$(jq -er '.uuid' <<< "$profile") && inbounds=$(jq -ce '[.inbounds[].uuid] | select(length > 0)' <<< "$profile") || return 1
-    if [ ! -s "$DIR_BRIDGE/bridge-node" ]; then
-        create_object "$DIR_BRIDGE/bridge-node" /api/nodes "$(jq -cn \
-            --arg address "$BRIDGE_IP" --arg uuid "$uuid" --argjson inbounds "$inbounds" '
-            {name:"RU-Bridge-Ya-CDN",address:$address,port:2222,countryCode:"RU",
-             configProfile:{activeConfigProfileUuid:$uuid,activeInbounds:$inbounds}}
-        ')" || return 1
-    else
-        assign_profile "$(read_state "$DIR_BRIDGE/bridge-node")" "$uuid" "$inbounds"
-    fi
+    node_uuid=$(read_state "$DIR_BRIDGE/bridge-node") && [ -n "$node_uuid" ] || return 1
+    assign_profile "$node_uuid" "$uuid" "$inbounds"
 }
 
 build_bridge_host() {
@@ -1280,10 +1325,11 @@ print_node_command() {
     local domain="$1"
     local ip="$2"
     local bridge_ip="${3:-}"
+    local operation="${4:-configure}"
     local arguments=" restore"
 
     if [ -n "$bridge_ip" ]; then
-        arguments=" configure $domain $bridge_ip"
+        arguments=" $operation $domain $bridge_ip"
     fi
     echo -e "${YELLOW}${WARNING}${NC} Action required"
     echo -e "${CYAN}On $ip node ($domain), run:${NC}"
@@ -1348,14 +1394,33 @@ check_xhttp_exit() (
     return 1
 )
 
+probe_bridge_xhttp() {
+    local domain="$1"
+    local port="$2"
+    local path="/api/v1/stream/"
+    local session padding response status=0
+
+    read -r session < /proc/sys/kernel/random/uuid || return 1
+    printf -v padding '%0256d' 0
+    # The downstream stream stays open without VLESS traffic. Verify its response headers.
+    response=$(curl -4 --noproxy '*' -s --http2 --connect-timeout 2 --max-time 3 \
+        --resolve "$domain:443:127.0.0.1" --header "X-Cache: https://$domain${path}?_q=$padding" \
+        --dump-header - -o /dev/null "https://$domain$path$session") || status=$?
+    [[ "$status" = 0 || "$status" = 28 ]] &&
+        grep -Eq '^HTTP/2 200[[:space:]]*$' <<< "$response" &&
+        grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' <<< "$response" &&
+        grep -Eiq "^x-bridge-upstream:[[:space:]]*127\.0\.0\.1:$port[[:space:]]*$" <<< "$response"
+}
+
 check_bridge_routes() {
     local routes="$1"
     local rows domain port listeners attempt
     rows=$(jq -er '.[] | [.domain,.port] | @tsv' <<< "$routes") || return 1
     while IFS=$'\t' read -r domain port; do
+        [[ "$port" =~ ^[0-9]+$ ]] || return 1
         for ((attempt=1; attempt<=5; attempt++)); do
             listeners=$(ss -H -ltn "sport = :$port") || return 1
-            if [[ "$listeners" == *"127.0.0.1:$port "* ]] && check_exit_https "cdn.$domain" 127.0.0.1; then
+            if [[ "$listeners" == *"127.0.0.1:$port "* ]] && probe_bridge_xhttp "cdn.$domain" "$port"; then
                 break
             fi
             if [ "$attempt" -lt 5 ]; then
@@ -1363,7 +1428,10 @@ check_bridge_routes() {
                 sleep 2
             fi
         done
-        [ "$attempt" -le 5 ] || return 1
+        if [ "$attempt" -gt 5 ]; then
+            printf 'XHTTP check failed for cdn.%s on local port %s\n' "$domain" "$port" >&2
+            return 1
+        fi
     done <<< "$rows"
 }
 
@@ -1406,13 +1474,13 @@ check_pending_node_changes() {
 setup_exit() {
     local dir="$DIR_BRIDGE/nodes/$NODE_DOMAIN"
     local operation="${1:-Preparing XHTTP bridge}"
-    local running_nginx=""
+    local running_services=""
 
     if [ -f "$DIR_BRIDGE/containers.owned" ] && [ -f /opt/remnanode/docker-compose.yml ]; then
-        running_nginx=$(cd /opt/remnanode && docker compose ps --status running --services remnawave-nginx) ||
-            error "Failed to check bridge Nginx"
+        running_services=$(cd /opt/remnanode && docker compose ps --status running --services) ||
+            error "Failed to check bridge services"
     fi
-    if [ "$running_nginx" != remnawave-nginx ]; then
+    if ! grep -Fxq remnawave-nginx <<< "$running_services"; then
         check_bridge_https_port
     fi
 
@@ -1433,10 +1501,11 @@ setup_exit() {
     echo -e "${GRAY}  ${ARROW}${NC} Preparing the XHTTP exit profile"
     exit_inbound=$(ensure_exit_profile "$dir") || error "Failed to prepare the exit profile"
     state_file "$dir/exit-inbound" "$exit_inbound" || error "Failed to save the exit inbound"
+    load_bridge_name_suffix || error "Failed to load the bridge name suffix"
     service_uuid=$(ensure_backend_user "$exit_inbound") || error "Failed to prepare the bridge backend user"
     state_file "$DIR_BRIDGE/backend-vless" "$service_uuid" || error "Failed to save the backend user"
     routes=$(list_routes "$dir") && profile=$(update_bridge_profile "$routes") &&
-        activate_bridge_inbounds "$profile" || error "Failed to configure the bridge node"
+        ensure_bridge_node "$profile" || error "Failed to prepare the bridge node in the panel"
     bridge_inbound=$(jq -er --arg tag "$(jq -r '.inbound' "$dir/route.json")" \
         '.inbounds[] | select(.tag == $tag) | .uuid' <<< "$profile") || error "Bridge inbound not found"
     state_file "$dir/bridge-inbound" "$bridge_inbound" || error "Failed to save the inbound"
@@ -1455,11 +1524,16 @@ setup_exit() {
     if [ ! -f "$DIR_BRIDGE/containers" ]; then
         write_bridge_compose "$secret" ||
             error "Failed to write Docker Compose configuration"
+    fi
+    if [ ! -f "$DIR_BRIDGE/containers" ] || ! grep -Fxq remnanode <<< "$running_services" ||
+        ! grep -Fxq remnawave-nginx <<< "$running_services"; then
         echo -e "${GRAY}  ${ARROW}${NC} Starting bridge services"
         (cd /opt/remnanode && docker compose config -q && docker compose up -d) >&2 ||
             error "Failed to start bridge services"
         touch "$DIR_BRIDGE/containers" || error "Failed to save bridge service state"
-    else
+    fi
+    activate_bridge_inbounds "$profile" || error "Failed to activate the bridge inbounds"
+    if grep -Fxq remnawave-nginx <<< "$running_services"; then
         echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
         reload_bridge_nginx || error "Failed to reload Nginx"
     fi
@@ -1477,6 +1551,13 @@ setup_exit() {
     verify_saved_host "$dir" && verify_exit_profile "$dir" ||
         error "The exit node or profile has changed since setup"
     verify_original_access "$dir" || error "The original CDN profile or user squad access has changed for $NODE_DOMAIN"
+    if [ ! -f "$dir/switching" ]; then
+        print_node_command "$NODE_DOMAIN" "$NODE_IP" "$BRIDGE_IP" preflight
+        echo
+        read_input confirm "Did the node compatibility check pass? (y/n): " "$YELLOW"
+        echo
+        [[ "$confirm" = y || "$confirm" = Y ]] || error "Node setup is pending. Run Add node to continue"
+    fi
     touch "$dir/switching" || error "Failed to save the node switch state"
     echo -e "${CYAN}${INFO}${NC} Switching node to the exit profile..."
     echo -e "${GRAY}  ${ARROW}${NC} Activating the exit profile"
@@ -1883,7 +1964,7 @@ remove_bridge_services() {
         [ -f "$file" ] || continue
         clear_exit_state "${file%/*}" || error "Failed to remove the restored node state"
     done
-    rm -f -- "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
+    rm -f -- "$DIR_BRIDGE/backend-vless" "$DIR_BRIDGE/name-suffix" "$DIR_BRIDGE/containers" "$DIR_BRIDGE/containers.owned" \
         "$DIR_BRIDGE/bridge.ready" "$DIR_BRIDGE"/nginx.{before,next,pending} \
         "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove bridge state"
