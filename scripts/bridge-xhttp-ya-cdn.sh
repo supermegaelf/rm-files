@@ -1325,11 +1325,10 @@ print_node_command() {
     local domain="$1"
     local ip="$2"
     local bridge_ip="${3:-}"
-    local operation="${4:-configure}"
     local arguments=" restore"
 
     if [ -n "$bridge_ip" ]; then
-        arguments=" $operation $domain $bridge_ip"
+        arguments=" configure $domain $bridge_ip"
     fi
     echo -e "${YELLOW}${WARNING}${NC} Action required"
     echo -e "${CYAN}On $ip node ($domain), run:${NC}"
@@ -1551,26 +1550,21 @@ setup_exit() {
     verify_saved_host "$dir" && verify_exit_profile "$dir" ||
         error "The exit node or profile has changed since setup"
     verify_original_access "$dir" || error "The original CDN profile or user squad access has changed for $NODE_DOMAIN"
-    if [ ! -f "$dir/switching" ]; then
-        print_node_command "$NODE_DOMAIN" "$NODE_IP" "$BRIDGE_IP" preflight
-        echo
-        read_input confirm "Did the node compatibility check pass? (y/n): " "$YELLOW"
-        echo
-        [[ "$confirm" = y || "$confirm" = Y ]] || error "Node setup is pending. Run Add node to continue"
-    fi
     touch "$dir/switching" || error "Failed to save the node switch state"
-    echo -e "${CYAN}${INFO}${NC} Switching node to the exit profile..."
-    echo -e "${GRAY}  ${ARROW}${NC} Activating the exit profile"
-    assign_profile "$node_uuid" "$(read_state "$dir/exit-profile")" "$(jq -cn --arg id "$exit_inbound" '[$id]')" &&
-        wait_for_inbound "$node_uuid" "$exit_inbound" || error "Failed to activate the exit profile"
-    echo -e "${GREEN}${CHECK}${NC} Exit profile activated"
-    echo
     print_node_command "$NODE_DOMAIN" "$NODE_IP" "$BRIDGE_IP"
     echo
     read_input confirm "Is the node configuration applied? (y/n): " "$YELLOW"
     echo
     [[ "$confirm" = y || "$confirm" = Y ]] ||
         error "Node setup is pending. Run Add node to continue or Remove node to restore direct access"
+
+    verify_exit_profile "$dir" || error "The exit node or profile has changed since setup"
+    echo -e "${CYAN}${INFO}${NC} Switching node to the exit profile..."
+    echo -e "${GRAY}  ${ARROW}${NC} Activating the exit profile"
+    assign_profile "$node_uuid" "$(read_state "$dir/exit-profile")" "$(jq -cn --arg id "$exit_inbound" '[$id]')" &&
+        wait_for_inbound "$node_uuid" "$exit_inbound" || error "Failed to activate the exit profile"
+    echo -e "${GREEN}${CHECK}${NC} Exit profile activated"
+    echo
 
     echo -e "${CYAN}${INFO}${NC} Checking XHTTP connection..."
     echo -e "${GRAY}  ${ARROW}${NC} Checking HTTPS on the node"
