@@ -1373,26 +1373,12 @@ confirm_cdn_origin() {
     local finalize_bridge="${3:-false}"
     local domain="${dir##*/}"
     local cdn_ip confirm
-    local prompt="Is the new origin active and the XHTTP connection working? (y/n): "
 
     cdn_ip=$(jq -er '.address' "$dir/host.json") || return 1
     echo -e "${YELLOW}${WARNING}${NC} Action required"
-    if [ "$origin_ip" = "$BRIDGE_IP" ]; then
-        echo -e "${CYAN}Change the Yandex CDN origin IP for cdn.$domain to $origin_ip${NC}"
-        prompt="Does XHTTP work through the new origin? (y/n): "
-    else
-        echo -e "${CYAN}In Yandex Cloud CDN, configure the origin for cdn.$domain:${NC}"
-        echo -e "${WHITE}Origin address: $origin_ip${NC}"
-        echo -e "${WHITE}Origin protocol: HTTPS${NC}"
-        echo -e "${WHITE}Origin port: 443${NC}"
-        echo -e "${WHITE}Origin Host: $domain${NC}"
-        echo -e "${WHITE}Origin SNI: $domain${NC}"
-        echo
-        echo -e "${GRAY}  ${ARROW}${NC} Keep DNS and the CDN certificate unchanged"
-        echo -e "${GRAY}  ${ARROW}${NC} Wait for the change and test a new XHTTP connection through cdn.$domain"
-    fi
+    echo -e "${CYAN}Change the Yandex CDN origin IP for cdn.$domain to $origin_ip${NC}"
     echo
-    read_input confirm "$prompt" "$YELLOW"
+    read_input confirm "Does XHTTP work through the new origin? (y/n): " "$YELLOW"
     echo
     [[ "$confirm" = y || "$confirm" = Y ]] || return 1
     if [ "$finalize_bridge" = true ]; then
@@ -1613,6 +1599,10 @@ restore_exit() {
         if [ -n "$block_title" ]; then
             echo -e "${CYAN}${INFO}${NC} ${block_title}..."
             echo -e "${GRAY}  ${ARROW}${NC} Continuing removal of the restored node"
+            if [ "$block_title" = "Restoring node in panel" ]; then
+                echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
+                echo
+            fi
         fi
         return 0
     fi
@@ -1659,8 +1649,15 @@ restore_exit() {
     echo -e "${CYAN}${INFO}${NC} ${block_title:-Restoring host in panel}..."
     if [ -f "$dir/switching" ]; then
         restore_panel_host "$dir" || return 1
+    fi
+    if [ "$block_title" = "Restoring node in panel" ]; then
+        echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
+    fi
+    if [ -f "$dir/switching" ]; then
         echo
         confirm_cdn_origin "$dir" "$ip" || error "Direct CDN access is unconfirmed. Restore the origin and retry removal"
+    elif [ "$block_title" = "Restoring node in panel" ]; then
+        echo
     fi
     if [ -z "$block_title" ]; then
         echo -e "${GREEN}${CHECK}${NC} Host restored"
@@ -1736,9 +1733,10 @@ remove_node() {
     echo
     [[ "$selection" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$selection" -lt "$i" ] || error "Invalid selection"
     dir="${directories[$((selection - 1))]}"
-    echo -e "${YELLOW}${WARNING}${NC} This will restore direct CDN access for ${dir##*/} and remove its bridge route"
     if [ "${#directories[@]}" -eq 1 ]; then
-        echo -e "${YELLOW}${WARNING}${NC} This is the last node. The bridge will be removed"
+        echo -e "${YELLOW}${WARNING}${NC} This will restore direct CDN access for ${dir##*/} and remove the bridge"
+    else
+        echo -e "${YELLOW}${WARNING}${NC} This will restore direct CDN access for ${dir##*/} and remove its bridge route"
     fi
     echo
     local confirm
@@ -1787,8 +1785,6 @@ remove_node() {
     fi
     routes=$(list_routes) || error "Failed to read the remaining routes"
     if [ "$routes" = '[]' ]; then
-        echo -e "${GREEN}${CHECK}${NC} Node restored in panel"
-        echo
         remove_bridge_services
         return
     fi
