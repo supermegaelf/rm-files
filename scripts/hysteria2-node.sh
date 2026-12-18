@@ -1,8 +1,8 @@
 #!/bin/bash
 
-#======================
-# HYSTERIA2 MANAGEMENT
-#======================
+#==========================
+# REMNAWAVE HYSTERIA2 NODE
+#==========================
 
 readonly RED='\033[0;31m'
 readonly GREEN='\033[0;32m'
@@ -64,9 +64,9 @@ check_system() {
 
 show_main_menu() {
     echo
-    echo -e "${PURPLE}======================${NC}"
-    echo -e "${WHITE}HYSTERIA2 MANAGEMENT${NC}"
-    echo -e "${PURPLE}======================${NC}"
+    echo -e "${PURPLE}=========================${NC}"
+    echo -e "${WHITE}REMNAWAVE HYSTERIA2 NODE${NC}"
+    echo -e "${PURPLE}=========================${NC}"
     echo
     echo -e "${GREEN}1.${NC} Install"
     if [ -f "/opt/remnanode/.hysteria2/state.sh" ]; then
@@ -138,7 +138,7 @@ load_state() {
 #=================
 
 input_host_remark() {
-    echo -ne "${CYAN}Host remark (e.g., 🇩🇪 Германия резерв): ${NC}"
+    echo -ne "${CYAN}Host remark (e.g., 🇳🇱 Нидерланды резерв, 🇩🇪 Германия резерв, 🇫🇮 Финляндия резерв): ${NC}"
     read -r HOST_REMARK || error "Failed to read host remark"
     while ! validate_host_remark "$HOST_REMARK"; do
         echo -e "${RED}${CROSS}${NC} Host remark must be between 1 and 100 characters!"
