@@ -36,11 +36,16 @@ validate_host_remark() {
 
 error() {
     echo -e "${RED}${CROSS}${NC} $1" >&2
+    report_saved_state
+    exit 1
+}
+
+report_saved_state() {
+    echo >&2
     if [ -f "/opt/remnanode/.hysteria2/state.sh" ]; then
         echo -e "${YELLOW}${WARNING}${NC} Setup state and backups saved in /opt/remnanode/.hysteria2" >&2
+        echo >&2
     fi
-    echo >&2
-    exit 1
 }
 
 check_system() {
@@ -138,7 +143,7 @@ load_state() {
 #=================
 
 input_host_remark() {
-    echo -ne "${CYAN}Host remark (e.g., 🇳🇱 Нидерланды резерв, 🇩🇪 Германия резерв, 🇫🇮 Финляндия резерв): ${NC}"
+    echo -ne "${CYAN}Host remark (e.g., 🇩🇪 Германия резерв, 🇳🇱 Нидерланды резерв, 🇫🇮 Финляндия резерв): ${NC}"
     read -r HOST_REMARK || error "Failed to read host remark"
     while ! validate_host_remark "$HOST_REMARK"; do
         echo -e "${RED}${CROSS}${NC} Host remark must be between 1 and 100 characters!"
@@ -372,7 +377,9 @@ wait_for_node() {
             fi
         fi
         if [ "$attempt" -lt "$max_attempts" ]; then
-            echo -e "${GRAY}  ${ARROW}${NC} Waiting for node ($attempt/$max_attempts)"
+            if [ "$attempt" -eq 1 ]; then
+                echo -e "${GRAY}  ${ARROW}${NC} Waiting for node"
+            fi
             sleep 3
         fi
         ((attempt++))
@@ -465,8 +472,10 @@ recreate_node() {
 }
 
 restore_pending_compose() {
+    echo -e "${CYAN}${INFO}${NC} Restoring previous Docker Compose configuration..."
     local candidate
     if ! cmp -s "/opt/remnanode/docker-compose.yml" "/opt/remnanode/.hysteria2/docker-compose.yml.previous"; then
+        echo -e "${GRAY}  ${ARROW}${NC} Restoring saved Compose file"
         cmp -s "/opt/remnanode/docker-compose.yml" "/opt/remnanode/.hysteria2/docker-compose.yml.pending" ||
             error "Compose file changed during an incomplete operation. Review the saved copies"
         candidate=$(mktemp "/opt/remnanode/.hysteria2-compose.XXXXXX.yml") || error "Failed to prepare Compose recovery"
@@ -475,19 +484,21 @@ restore_pending_compose() {
             mv -f "$candidate" "/opt/remnanode/docker-compose.yml" ||
             error "Failed to restore the previous Compose file"
     fi
+    echo -e "${GRAY}  ${ARROW}${NC} Recreating remnanode and checking node status"
     docker compose config -q && recreate_node && wait_for_node ||
         error "Failed to restore Compose configuration. Review /opt/remnanode/.hysteria2/compose.log"
     rm -f "/opt/remnanode/.hysteria2/docker-compose.yml.pending" || error "Failed to clear completed Compose recovery"
+    echo -e "${GREEN}${CHECK}${NC} Previous Docker Compose configuration restored"
 }
 
 configure_compose() {
     local action="$1"
-    echo -e "${CYAN}${INFO}${NC} Updating Docker Compose configuration..."
     local candidate config snapshot pending
     if [ -f "/opt/remnanode/.hysteria2/docker-compose.yml.pending" ]; then
-        echo -e "${GRAY}  ${ARROW}${NC} Recovering interrupted Compose update"
         restore_pending_compose
+        echo
     fi
+    echo -e "${CYAN}${INFO}${NC} Updating Docker Compose configuration..."
     snapshot=$(mktemp "/opt/remnanode/.hysteria2-compose.XXXXXX.yml") || error "Failed to prepare Compose snapshot"
     cp -a "/opt/remnanode/docker-compose.yml" "$snapshot" || error "Failed to copy Compose file"
     candidate=$(mktemp "/opt/remnanode/.hysteria2-compose.XXXXXX.yml") || error "Failed to prepare Compose file"
@@ -536,9 +547,11 @@ configure_compose() {
         return 0
     fi
 
-    echo -e "${YELLOW}${WARNING}${NC} Compose update failed, restoring previous configuration"
+    echo -e "${RED}${CROSS}${NC} Failed to update Docker Compose" >&2
+    echo
     restore_pending_compose
-    error "Compose update failed. Previous configuration restored"
+    report_saved_state
+    exit 1
 }
 
 configure_renewal_hook() {
@@ -788,6 +801,16 @@ update_node_inbounds() {
     ' <<< "$response" >/dev/null
 }
 
+restore_previous_inbounds() {
+    echo -e "${CYAN}${INFO}${NC} Restoring previous node inbounds..."
+    echo -e "${GRAY}  ${ARROW}${NC} Deactivating Hysteria2 on $NODE_NAME"
+    update_node_inbounds remove && wait_for_node inactive ||
+        error "Failed to restore previous node inbounds"
+    ACTIVATION_PENDING=false
+    save_state
+    echo -e "${GREEN}${CHECK}${NC} Previous node inbounds restored"
+}
+
 configure_node_inbounds() {
     local action="$1"
     echo -e "${CYAN}${INFO}${NC} Updating active node inbounds..."
@@ -806,12 +829,11 @@ configure_node_inbounds() {
         ACTIVATION_PENDING=true
         save_state
         if ! update_node_inbounds install || ! wait_for_node active; then
-            echo -e "${YELLOW}${WARNING}${NC} Hysteria2 activation failed, restoring previous inbounds"
-            update_node_inbounds remove && wait_for_node inactive ||
-                error "Failed to deactivate Hysteria2. Check node configuration before retrying"
-            ACTIVATION_PENDING=false
-            save_state
-            error "Hysteria2 activation failed. Previous inbounds restored"
+            echo -e "${RED}${CROSS}${NC} Hysteria2 activation failed" >&2
+            echo
+            restore_previous_inbounds
+            report_saved_state
+            exit 1
         fi
     else
         echo -e "${GRAY}  ${ARROW}${NC} Deactivating Hysteria2 on $NODE_NAME"
@@ -836,9 +858,10 @@ recover_interrupted_activation() {
     echo
     echo -e "${CYAN}${INFO}${NC} Checking interrupted Hysteria2 activation..."
     if ! wait_for_node active; then
-        echo -e "${GRAY}  ${ARROW}${NC} Restoring node inbounds before retrying"
-        update_node_inbounds remove && wait_for_node inactive ||
-            error "Failed to recover interrupted Hysteria2 activation"
+        echo -e "${RED}${CROSS}${NC} Hysteria2 is not running" >&2
+        echo
+        restore_previous_inbounds
+        return 0
     fi
     ACTIVATION_PENDING=false
     save_state
@@ -1086,9 +1109,9 @@ install_hysteria2() {
     echo
     add_hy2_inbound
     echo
-    configure_node_inbounds install
-    echo
     configure_squad install
+    echo
+    configure_node_inbounds install
     echo
     configure_host install
     PHASE=installed
@@ -1098,10 +1121,6 @@ install_hysteria2() {
     echo -e "${PURPLE}========================${NC}"
     echo -e "${GREEN}${CHECK}${NC} Installation complete"
     echo -e "${PURPLE}========================${NC}"
-    echo
-    echo -e "${CYAN}Node:${NC} ${WHITE}$NODE_NAME ($SELFSTEAL_DOMAIN)${NC}"
-    echo -e "${CYAN}Host:${NC} ${WHITE}$HOST_REMARK${NC}"
-    echo -e "${CYAN}Backups:${NC} ${WHITE}/opt/remnanode/.hysteria2${NC}"
     echo
 }
 
@@ -1166,11 +1185,9 @@ remove_hysteria2() {
     local backup_dir="/opt/remnanode/hysteria2-backup-$(date +%Y%m%d-%H%M%S)-$$"
     mv "/opt/remnanode/.hysteria2" "$backup_dir" || error "Failed to archive setup backups"
     echo
-    echo -e "${PURPLE}=====================${NC}"
+    echo -e "${PURPLE}===================${NC}"
     echo -e "${GREEN}${CHECK}${NC} Removal complete"
-    echo -e "${PURPLE}=====================${NC}"
-    echo
-    echo -e "${CYAN}Backups:${NC} ${WHITE}$backup_dir${NC}"
+    echo -e "${PURPLE}===================${NC}"
     echo
 }
 
