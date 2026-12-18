@@ -1122,6 +1122,8 @@ install_hysteria2() {
     echo -e "${GREEN}${CHECK}${NC} Installation complete"
     echo -e "${PURPLE}========================${NC}"
     echo
+    echo -e "${WHITE}• If automatic server selection is enabled, add the UUID of the new Hysteria2 host to the Xray JSON template!${NC}"
+    echo
 }
 
 remove_hysteria2() {
@@ -1185,9 +1187,11 @@ remove_hysteria2() {
     local backup_dir="/opt/remnanode/hysteria2-backup-$(date +%Y%m%d-%H%M%S)-$$"
     mv "/opt/remnanode/.hysteria2" "$backup_dir" || error "Failed to archive setup backups"
     echo
-    echo -e "${PURPLE}===================${NC}"
+    echo -e "${PURPLE}=====================${NC}"
     echo -e "${GREEN}${CHECK}${NC} Removal complete"
-    echo -e "${PURPLE}===================${NC}"
+    echo -e "${PURPLE}=====================${NC}"
+    echo
+    echo -e "${WHITE}• If automatic server selection is enabled, delete the UUID of the current Hysteria2 host from the Xray JSON template!${NC}"
     echo
 }
 
