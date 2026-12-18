@@ -496,7 +496,8 @@ install_bridge() {
     echo -e "${GREEN}${CHECK}${NC} Installation complete"
     echo -e "${PURPLE}========================${NC}"
     echo
-    echo -e "${YELLOW}${WARNING} Action required${NC}"
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
+    echo
     print_restrict_commands "${HOST_REMARK:-$NODE_DOMAIN}" "$NODE_IP" "$BRIDGE_IP"
     echo
 }
@@ -547,7 +548,8 @@ add_node() {
     echo -e "${GREEN}${CHECK}${NC} Node added"
     echo -e "${PURPLE}=============${NC}"
     echo
-    echo -e "${YELLOW}${WARNING} Action required${NC}"
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
+    echo
     print_restrict_commands "${HOST_REMARK:-$NODE_DOMAIN}" "$NODE_IP" "$BRIDGE_IP"
     echo
 }
@@ -600,7 +602,8 @@ remove_node() {
         restore_panel_host "$selected_node" "$original_host"
         echo
         _remove_bridge_services
-        echo -e "${YELLOW}${WARNING} Action required${NC}"
+        echo -e "${YELLOW}${WARNING}${NC} Action required"
+        echo
         print_reopen_commands "${HOST_REMARK:-$selected_node}" "$node_ip" "$bridge_ip"
         echo
         return
@@ -620,7 +623,8 @@ remove_node() {
     echo -e "${GREEN}${CHECK}${NC} Node removed"
     echo -e "${PURPLE}===============${NC}"
     echo
-    echo -e "${YELLOW}${WARNING} Action required${NC}"
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
+    echo
     print_reopen_commands "${HOST_REMARK:-$selected_node}" "$node_ip" "$bridge_ip"
     echo
 }
@@ -670,7 +674,8 @@ remove_bridge() {
     _remove_bridge_services
 
     if [ -n "$reopen_out" ]; then
-        echo -e "${YELLOW}${WARNING} Action required${NC}"
+        echo -e "${YELLOW}${WARNING}${NC} Action required"
+        echo
         printf '%s' "$reopen_out"
     fi
 }
