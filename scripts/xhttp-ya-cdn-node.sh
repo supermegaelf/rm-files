@@ -2021,7 +2021,8 @@ delete_node() {
     echo -e "${PURPLE}=========================${NC}"
     echo
     if [ "$PANEL_OBJECTS_KEPT" = true ]; then
-        echo -e "${YELLOW}${WARNING} Action required${NC}"
+        echo -e "${YELLOW}${WARNING}${NC} Action required"
+        echo
         echo -e "${WHITE}• Some panel objects were kept, review and remove them in the panel manually${NC}"
         echo
     fi

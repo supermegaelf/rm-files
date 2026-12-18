@@ -1331,6 +1331,7 @@ print_node_command() {
         arguments=" configure $domain $bridge_ip"
     fi
     echo -e "${YELLOW}${WARNING}${NC} Action required"
+    echo
     echo -e "${CYAN}On $ip node ($domain), run:${NC}"
     echo
     echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/main/scripts/bridge-xhttp-ya-cdn-node.sh)${arguments}${NC}"
@@ -1443,6 +1444,7 @@ confirm_cdn_origin() {
 
     cdn_ip=$(jq -er '.address' "$dir/host.json") || return 1
     echo -e "${YELLOW}${WARNING}${NC} Action required"
+    echo
     echo -e "${CYAN}Change the Yandex CDN origin IP for cdn.$domain to $origin_ip${NC}"
     echo
     read_input confirm "Does XHTTP work through the new origin? (y/n): " "$YELLOW"
