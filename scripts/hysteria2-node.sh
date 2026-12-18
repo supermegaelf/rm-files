@@ -143,7 +143,7 @@ load_state() {
 #=================
 
 input_host_remark() {
-    echo -ne "${CYAN}Host remark (e.g., 🇩🇪 Германия резерв, 🇳🇱 Нидерланды резерв, 🇫🇮 Финляндия резерв): ${NC}"
+    echo -ne "${CYAN}Host remark (e.g., 🇩🇪 Германия | Резерв, 🇳🇱 Нидерланды | Резерв, 🇫🇮 Финляндия | Резерв): ${NC}"
     read -r HOST_REMARK || error "Failed to read host remark"
     while ! validate_host_remark "$HOST_REMARK"; do
         echo -e "${RED}${CROSS}${NC} Host remark must be between 1 and 100 characters!"
