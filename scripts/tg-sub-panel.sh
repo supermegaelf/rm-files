@@ -577,14 +577,24 @@ main() {
     if [ "$SHIM_INSTALLED" = true ]; then
         case $CHOICE in
             1) confirm_removal ;;
-            2) echo; echo -e "${YELLOW}${WARNING}${NC} Exiting..."; exit 0 ;;
+            2)
+                echo
+                echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
+                exit 0
+                ;;
             3) setup_tg ;;
             *) echo; error "Invalid option. Please enter 1-3." ;;
         esac
     else
         case $CHOICE in
             1) setup_tg ;;
-            2) echo; echo -e "${YELLOW}${WARNING}${NC} Exiting..."; exit 0 ;;
+            2)
+                echo
+                echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
+                exit 0
+                ;;
             *) echo; error "Invalid option. Please enter 1-2." ;;
         esac
     fi
