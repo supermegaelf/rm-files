@@ -22,7 +22,7 @@ readonly ARROW="→"
 DIR_REMNAWAVE="/usr/local/remnawave_reverse/"
 
 SCRIPT_VERSION="1.0.0"
-NODE_VERSION="2.8.0"
+NODE_VERSION="3.4.6"
 TG_TEMPLATE_NAME="tg"
 
 #======================
