@@ -326,7 +326,7 @@ input_bridge_settings() {
 # BRIDGE CONFIGURATION
 #======================
 
-NODE_VERSION="3.2.2"
+NODE_VERSION="3.4.6"
 BRIDGE_NGINX_IMAGE="nginx:1.28"
 BRIDGE_NGINX_CONF="/opt/remnanode/nginx.conf"
 
