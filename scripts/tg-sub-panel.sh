@@ -126,6 +126,8 @@ check_service_subscription() {
 
     user_response=$(curl -fsS --connect-timeout 10 --max-time 30 \
         -H "Authorization: Bearer $REMNAWAVE_TOKEN" \
+        -H 'X-Forwarded-For: 127.0.0.1' \
+        -H 'X-Forwarded-Proto: https' \
         -H 'X-Remnawave-Client-Type: browser' \
         "http://127.0.0.1:3000/api/users/by-short-uuid/${SERVICE_SHORT_UUID}") || error "Failed to check TG service user"
     if ! jq -e --arg uuid "$SERVICE_SHORT_UUID" '
@@ -376,7 +378,9 @@ GRACE_EOF
         error "Failed to validate shim router. See /tmp/.tgshim.log"
     fi
     local attempt=1 response
-    while ! response=$(curl -fsS --max-time 5 -A 'Happ' -H 'Accept: */*' -H 'X-Forwarded-Proto: https' \
+    while ! response=$(curl -fsS --max-time 5 -A 'Happ' -H 'Accept: */*' \
+        -H 'X-Forwarded-For: 127.0.0.1' \
+        -H 'X-Forwarded-Proto: https' \
         -w $'\n%{http_code}' "http://127.0.0.1:3011/${SUB_PREFIX}/${SERVICE_SHORT_UUID}" 2>> /tmp/.tgshim.log) ||
         [ "${response##*$'\n'}" != 200 ] || [ -z "${response%$'\n'*}" ]; do
         if [ "$attempt" -ge 5 ]; then
