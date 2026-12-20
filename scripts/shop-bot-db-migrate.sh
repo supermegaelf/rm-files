@@ -1,5 +1,9 @@
 #!/bin/bash
 
+#=====================
+# SHOP-BOT DB MIGRATE
+#=====================
+
 set -euo pipefail
 
 readonly RED='\033[0;31m'
@@ -18,6 +22,9 @@ readonly WARNING="!"
 readonly INFO="*"
 readonly ARROW="→"
 
+#===========================
+# ENVIRONMENT CONFIGURATION
+#===========================
 ENV_FILE="/root/shop-bot/.env"
 if [ -f "$ENV_FILE" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
@@ -36,6 +43,9 @@ if [ -f "$ENV_FILE" ]; then
     done < "$ENV_FILE"
 fi
 
+#================
+# MENU FUNCTIONS
+#================
 show_main_menu() {
     echo
     echo -e "${PURPLE}====================${NC}"
@@ -51,6 +61,9 @@ show_main_menu() {
     echo -ne "${CYAN}Enter your choice (1, 2, or 3): ${NC}"
 }
 
+#=======================
+# SOURCE DATABASE INPUT
+#=======================
 input_source_db_host() {
     echo -ne "${CYAN}Database host (default: ${DB_ADDRESS:-localhost}, press ENTER to use it): ${NC}"
     read input_host
@@ -101,6 +114,9 @@ input_source_db_name() {
     done
 }
 
+#=================
+# DATABASE EXPORT
+#=================
 export_database() {
     echo -e "${CYAN}${INFO}${NC} Enter source database connection details:"
     echo
@@ -320,6 +336,9 @@ export_database() {
     echo
 }
 
+#=======================
+# TARGET DATABASE INPUT
+#=======================
 input_target_db_host() {
     echo -ne "${CYAN}Database host (default: ${DB_ADDRESS:-localhost}): ${NC}"
     read input_host
@@ -386,6 +405,9 @@ input_dump_file() {
     return 0
 }
 
+#=================
+# DATABASE IMPORT
+#=================
 import_database() {
     echo -e "${CYAN}${INFO}${NC} Enter target database connection details:"
     echo
@@ -571,6 +593,9 @@ import_database() {
     echo
 }
 
+#==================
+# MAIN ENTRY POINT
+#==================
 main() {
     show_main_menu
     read CHOICE
