@@ -83,9 +83,9 @@ check_commands() {
     done
 }
 
-#================================
+#===============================
 # INSTALLATION STATUS FUNCTIONS
-#================================
+#===============================
 
 check_panel_installed() {
     [ ! -L /opt/beszel ] && [ -f /opt/beszel/docker-compose.yml ] &&
