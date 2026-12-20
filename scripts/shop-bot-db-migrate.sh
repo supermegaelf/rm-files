@@ -52,13 +52,13 @@ show_main_menu() {
     echo -e "${WHITE}SHOP-BOT DB MIGRATE${NC}"
     echo -e "${PURPLE}====================${NC}"
     echo
-    echo -e "${CYAN}Please select an action:${NC}"
+    echo -e "${CYAN}Please select an option:${NC}"
     echo
     echo -e "${GREEN}1.${NC} Export"
     echo -e "${GREEN}2.${NC} Import"
-    echo -e "${RED}3.${NC} Exit"
+    echo -e "${YELLOW}3.${NC} Exit"
     echo
-    echo -ne "${CYAN}Enter your choice (1, 2, or 3): ${NC}"
+    echo -ne "${CYAN}Enter your choice: ${NC}"
 }
 
 #=======================
@@ -75,7 +75,9 @@ input_source_db_port() {
     read input_port
     SOURCE_DB_PORT="${input_port:-${DB_PORT:-3306}}"
     if ! [[ "$SOURCE_DB_PORT" =~ ^[0-9]+$ ]] || [ "$SOURCE_DB_PORT" -lt 1 ] || [ "$SOURCE_DB_PORT" -gt 65535 ]; then
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid port number! Port must be between 1 and 65535."
+        echo
         return 1
     fi
 }
@@ -85,7 +87,9 @@ input_source_db_user() {
     read input_user
     SOURCE_DB_USER="${input_user:-${DB_USER:-}}"
     while [[ -z "$SOURCE_DB_USER" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Database user cannot be empty!"
+        echo
         echo -ne "${CYAN}Database user: ${NC}"
         read SOURCE_DB_USER
     done
@@ -108,7 +112,9 @@ input_source_db_name() {
     read input_name
     SOURCE_DB_NAME="${input_name:-${DB_NAME:-shop}}"
     while [[ -z "$SOURCE_DB_NAME" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Database name cannot be empty!"
+        echo
         echo -ne "${CYAN}Database name: ${NC}"
         read SOURCE_DB_NAME
     done
@@ -118,7 +124,7 @@ input_source_db_name() {
 # DATABASE EXPORT
 #=================
 export_database() {
-    echo -e "${CYAN}${INFO}${NC} Enter source database connection details:"
+    echo -e "${CYAN}Enter source database connection details:${NC}"
     echo
     
     input_source_db_host
@@ -131,6 +137,9 @@ export_database() {
     
     OUTPUT_FILE="${OUTPUT_FILE:-/root/shop.sql}"
 
+    echo
+    echo -e "${GREEN}Checking source database${NC}"
+    echo -e "${GREEN}========================${NC}"
     echo
     echo -e "${CYAN}${INFO}${NC} Checking database connection..."
     
@@ -155,6 +164,7 @@ export_database() {
         if ! timeout 3 bash -c "echo > /dev/tcp/$SOURCE_DB_HOST/$SOURCE_DB_PORT" 2>/dev/null; then
             echo -e "${RED}${CROSS}${NC} Cannot connect to ${WHITE}$SOURCE_DB_HOST:$SOURCE_DB_PORT${NC}"
             echo -e "${GRAY}  ${ARROW}${NC} Check if database container is running: ${WHITE}docker ps | grep db${NC}"
+            echo
             return 1
         fi
         echo -e "${GRAY}  ${ARROW}${NC} Port is accessible"
@@ -163,6 +173,7 @@ export_database() {
         if ! timeout 3 bash -c "echo > /dev/tcp/$TEST_HOST/$SOURCE_DB_PORT" 2>/dev/null; then
             echo -e "${RED}${CROSS}${NC} Cannot connect to ${WHITE}$TEST_HOST:$SOURCE_DB_PORT${NC}"
             echo -e "${GRAY}  ${ARROW}${NC} Check if database container is running: ${WHITE}docker ps | grep db${NC}"
+            echo
             return 1
         fi
         echo -e "${GRAY}  ${ARROW}${NC} Port is accessible"
@@ -175,6 +186,7 @@ export_database() {
             if ! command -v mysql >/dev/null 2>&1; then
                 echo -e "${RED}${CROSS}${NC} Neither mariadb nor mysql client is installed"
                 echo -e "${GRAY}  ${ARROW}${NC} Install with: ${WHITE}apt-get install mariadb-client${NC}"
+                echo
                 return 1
             fi
         fi
@@ -189,7 +201,7 @@ export_database() {
         fi
     else
         if [ -z "$SOURCE_DB_PASS" ]; then
-            echo -e "${YELLOW}${WARNING}${NC} Password is empty! Trying to connect without password..."
+            echo -e "${YELLOW}  ${WARNING}${NC} Password is empty! Trying to connect without password..."
             CONNECTION_OUTPUT=$(timeout 5 $MYSQL_CMD -h "$SOURCE_DB_HOST" -P "$SOURCE_DB_PORT" -u "$SOURCE_DB_USER" --connect-timeout=5 -e "SELECT 1" "$SOURCE_DB_NAME" 2>&1) && CONNECTION_EXIT_CODE=0 || CONNECTION_EXIT_CODE=$?
         else
             CONNECTION_OUTPUT=$(MYSQL_PWD="$SOURCE_DB_PASS" timeout 5 $MYSQL_CMD -h "$SOURCE_DB_HOST" -P "$SOURCE_DB_PORT" -u "$SOURCE_DB_USER" --connect-timeout=5 -e "SELECT 1" "$SOURCE_DB_NAME" 2>&1) && CONNECTION_EXIT_CODE=0 || CONNECTION_EXIT_CODE=$?
@@ -204,9 +216,10 @@ export_database() {
         echo -e "${GRAY}  ${ARROW}${NC} Verify credentials in ${WHITE}/root/shop-bot/.env${NC}"
         echo -e "${GRAY}  ${ARROW}${NC} Check DB_ADDRESS and DB_PORT values"
         if [ -z "$SOURCE_DB_PASS" ]; then
-            echo -e "${YELLOW}${WARNING}${NC} Password (DB_PASS) is empty or not loaded from .env"
+            echo -e "${YELLOW}  ${WARNING}${NC} Password (DB_PASS) is empty or not loaded from .env"
             echo -e "${GRAY}  ${ARROW}${NC} Make sure DB_PASS is set in ${WHITE}/root/shop-bot/.env${NC}"
         fi
+        echo
         return 1
     fi
     echo -e "${GREEN}${CHECK}${NC} Connection successful"
@@ -272,6 +285,7 @@ export_database() {
             if ! command -v mysqldump >/dev/null 2>&1; then
                 echo -e "${RED}${CROSS}${NC} Neither mariadb-dump nor mysqldump is installed"
                 echo -e "${GRAY}  ${ARROW}${NC} Install with: ${WHITE}apt-get install mariadb-client${NC}"
+                echo
                 return 1
             fi
         fi
@@ -304,12 +318,14 @@ export_database() {
     if [ "${DUMP_EXIT_CODE:-1}" -ne 0 ]; then
         echo -e "${RED}${CROSS}${NC} Error creating dump"
         rm -f "$TMP_OUTPUT_FILE"
+        echo
         return 1
     fi
 
     if ! mv "$TMP_OUTPUT_FILE" "$OUTPUT_FILE"; then
         echo -e "${RED}${CROSS}${NC} Error finalizing dump file"
         rm -f "$TMP_OUTPUT_FILE"
+        echo
         return 1
     fi
     trap - EXIT INT TERM
@@ -350,7 +366,9 @@ input_target_db_port() {
     read input_port
     TARGET_DB_PORT="${input_port:-${DB_PORT:-3306}}"
     if ! [[ "$TARGET_DB_PORT" =~ ^[0-9]+$ ]] || [ "$TARGET_DB_PORT" -lt 1 ] || [ "$TARGET_DB_PORT" -gt 65535 ]; then
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid port number! Port must be between 1 and 65535."
+        echo
         return 1
     fi
 }
@@ -360,7 +378,9 @@ input_target_db_user() {
     read input_user
     TARGET_DB_USER="${input_user:-${DB_USER:-}}"
     while [[ -z "$TARGET_DB_USER" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Database user cannot be empty!"
+        echo
         echo -ne "${CYAN}Database user: ${NC}"
         read TARGET_DB_USER
     done
@@ -383,7 +403,9 @@ input_target_db_name() {
     read input_name
     TARGET_DB_NAME="${input_name:-${DB_NAME:-shop}}"
     while [[ -z "$TARGET_DB_NAME" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Database name cannot be empty!"
+        echo
         echo -ne "${CYAN}Database name: ${NC}"
         read TARGET_DB_NAME
     done
@@ -394,12 +416,16 @@ input_dump_file() {
     read input_file
     INPUT_FILE="${input_file:-/root/shop.sql}"
     while [[ -z "$INPUT_FILE" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Dump file path cannot be empty!"
+        echo
         echo -ne "${CYAN}Dump file path: ${NC}"
         read INPUT_FILE
     done
     if [ ! -f "$INPUT_FILE" ]; then
+        echo
         echo -e "${RED}${CROSS}${NC} Dump file not found: ${WHITE}$INPUT_FILE${NC}"
+        echo
         return 1
     fi
     return 0
@@ -409,7 +435,7 @@ input_dump_file() {
 # DATABASE IMPORT
 #=================
 import_database() {
-    echo -e "${CYAN}${INFO}${NC} Enter target database connection details:"
+    echo -e "${CYAN}Enter target database connection details:${NC}"
     echo
     
     input_target_db_host
@@ -427,6 +453,9 @@ import_database() {
     DUMP_SIZE=$(du -h "$INPUT_FILE" | cut -f1)
     DUMP_LINES=$(wc -l < "$INPUT_FILE")
 
+    echo
+    echo -e "${GREEN}Checking target database${NC}"
+    echo -e "${GREEN}========================${NC}"
     echo
     echo -e "${CYAN}${INFO}${NC} Checking database connection..."
     
@@ -451,6 +480,7 @@ import_database() {
         if ! timeout 3 bash -c "echo > /dev/tcp/$TARGET_DB_HOST/$TARGET_DB_PORT" 2>/dev/null; then
             echo -e "${RED}${CROSS}${NC} Cannot connect to ${WHITE}$TARGET_DB_HOST:$TARGET_DB_PORT${NC}"
             echo -e "${GRAY}  ${ARROW}${NC} Check if database container is running: ${WHITE}docker ps | grep db${NC}"
+            echo
             return 1
         fi
         echo -e "${GRAY}  ${ARROW}${NC} Port is accessible"
@@ -459,6 +489,7 @@ import_database() {
         if ! timeout 3 bash -c "echo > /dev/tcp/$TEST_HOST/$TARGET_DB_PORT" 2>/dev/null; then
             echo -e "${RED}${CROSS}${NC} Cannot connect to ${WHITE}$TEST_HOST:$TARGET_DB_PORT${NC}"
             echo -e "${GRAY}  ${ARROW}${NC} Check if database container is running: ${WHITE}docker ps | grep db${NC}"
+            echo
             return 1
         fi
         echo -e "${GRAY}  ${ARROW}${NC} Port is accessible"
@@ -471,6 +502,7 @@ import_database() {
             if ! command -v mysql >/dev/null 2>&1; then
                 echo -e "${RED}${CROSS}${NC} Neither mariadb nor mysql client is installed"
                 echo -e "${GRAY}  ${ARROW}${NC} Install with: ${WHITE}apt-get install mariadb-client${NC}"
+                echo
                 return 1
             fi
         fi
@@ -485,7 +517,7 @@ import_database() {
         fi
     else
         if [ -z "$TARGET_DB_PASS" ]; then
-            echo -e "${YELLOW}${WARNING}${NC} Password is empty! Trying to connect without password..."
+            echo -e "${YELLOW}  ${WARNING}${NC} Password is empty! Trying to connect without password..."
             CONNECTION_OUTPUT=$(timeout 5 $MYSQL_CMD -h "$TARGET_DB_HOST" -P "$TARGET_DB_PORT" -u "$TARGET_DB_USER" --connect-timeout=5 -e "SELECT 1" "$TARGET_DB_NAME" 2>&1) && CONNECTION_EXIT_CODE=0 || CONNECTION_EXIT_CODE=$?
         else
             CONNECTION_OUTPUT=$(MYSQL_PWD="$TARGET_DB_PASS" timeout 5 $MYSQL_CMD -h "$TARGET_DB_HOST" -P "$TARGET_DB_PORT" -u "$TARGET_DB_USER" --connect-timeout=5 -e "SELECT 1" "$TARGET_DB_NAME" 2>&1) && CONNECTION_EXIT_CODE=0 || CONNECTION_EXIT_CODE=$?
@@ -501,9 +533,10 @@ import_database() {
         echo -e "${GRAY}  ${ARROW}${NC} Verify credentials in ${WHITE}/root/shop-bot/.env${NC}"
         echo -e "${GRAY}  ${ARROW}${NC} Check DB_ADDRESS and DB_PORT values"
         if [ -z "$TARGET_DB_PASS" ]; then
-            echo -e "${YELLOW}${WARNING}${NC} Password (DB_PASS) is empty or not loaded from .env"
+            echo -e "${YELLOW}  ${WARNING}${NC} Password (DB_PASS) is empty or not loaded from .env"
             echo -e "${GRAY}  ${ARROW}${NC} Make sure DB_PASS is set in ${WHITE}/root/shop-bot/.env${NC}"
         fi
+        echo
         return 1
     fi
     echo -e "${GREEN}${CHECK}${NC} Connection successful"
@@ -548,6 +581,7 @@ import_database() {
         fi
         rm -f "$IMPORT_ERROR_LOG"
         trap - EXIT INT TERM
+        echo
         return 1
     fi
     rm -f "$IMPORT_ERROR_LOG"
@@ -619,11 +653,14 @@ main() {
             ;;
         3)
             echo
+            echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+            echo
             exit 0
             ;;
         *)
             echo
-            echo -e "${RED}${CROSS}${NC} Invalid choice. Please select 1, 2, or 3."
+            echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+            echo
             exit 1
             ;;
     esac

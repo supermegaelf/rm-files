@@ -73,6 +73,8 @@ show_main_menu() {
     echo -e "${WHITE}REMNAWAVE HYSTERIA2 NODE${NC}"
     echo -e "${PURPLE}=========================${NC}"
     echo
+    echo -e "${CYAN}Please select an option:${NC}"
+    echo
     echo -e "${GREEN}1.${NC} Install"
     if [ -f "/opt/remnanode/.hysteria2/state.sh" ]; then
         echo -e "${RED}2.${NC} Remove"
@@ -144,12 +146,13 @@ load_state() {
 
 input_host_remark() {
     echo -ne "${CYAN}Host remark (e.g., 🇩🇪 Германия | Резерв, 🇳🇱 Нидерланды | Резерв, 🇫🇮 Финляндия | Резерв): ${NC}"
-    read -r HOST_REMARK || error "Failed to read host remark"
+    read -r HOST_REMARK || { echo; error "Failed to read host remark"; }
     while ! validate_host_remark "$HOST_REMARK"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Host remark must be between 1 and 100 characters!"
         echo
         echo -ne "${CYAN}Host remark: ${NC}"
-        read -r HOST_REMARK || error "Failed to read host remark"
+        read -r HOST_REMARK || { echo; error "Failed to read host remark"; }
     done
 }
 
@@ -286,12 +289,14 @@ make_panel_api_request() {
     [ -n "$data" ] && args+=(-d "$data")
     if ! response=$(curl "${args[@]}" -w $'\n%{http_code}' "${PANEL_NODE_URL}${path}"); then
         echo -e "${RED}${CROSS}${NC} Panel API is not reachable" >&2
+        echo >&2
         return 1
     fi
     status="${response##*$'\n'}"
     response="${response%$'\n'*}"
     if [[ "$status" != 2?? ]]; then
         echo -e "${RED}${CROSS}${NC} Panel API $method $path failed (HTTP $status)" >&2
+        echo >&2
         return 1
     fi
     printf '%s' "$response"
@@ -1229,7 +1234,7 @@ main() {
         3)
             if [ ! -f "/opt/remnanode/.hysteria2/state.sh" ]; then
                 echo
-                echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-2."
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
                 echo
                 exit 1
             fi
@@ -1239,10 +1244,9 @@ main() {
             exit 0
             ;;
         *)
-            local max_option=2
-            [ -f "/opt/remnanode/.hysteria2/state.sh" ] && max_option=3
+
             echo
-            echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-$max_option."
+            echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
             echo
             exit 1
             ;;

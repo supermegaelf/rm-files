@@ -34,6 +34,7 @@ SWAP_STATUSES="expired,limited"
 #=======================
 error() {
     echo -e "${RED}${CROSS}${NC} $1"
+    echo
     exit 1
 }
 
@@ -57,24 +58,26 @@ check_prerequisites() {
 #=================
 input_service_shortuuid() {
     echo -ne "${CYAN}TG service shortUuid: ${NC}"
-    read -r SERVICE_SHORT_UUID || error "Input cancelled"
+    read -r SERVICE_SHORT_UUID || { echo; error "Input cancelled"; }
     while ! [[ "$SERVICE_SHORT_UUID" =~ ^[A-Za-z0-9_-]{4,64}$ ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid shortUuid!"
         echo
         echo -ne "${CYAN}TG service shortUuid: ${NC}"
-        read -r SERVICE_SHORT_UUID || error "Input cancelled"
+        read -r SERVICE_SHORT_UUID || { echo; error "Input cancelled"; }
     done
 }
 
 input_grace_days() {
     echo -ne "${CYAN}Grace days (default 1, 0 = unlimited): ${NC}"
-    read -r GRACE_DAYS || error "Input cancelled"
+    read -r GRACE_DAYS || { echo; error "Input cancelled"; }
     GRACE_DAYS="${GRACE_DAYS:-1}"
     while ! [[ "$GRACE_DAYS" =~ ^[0-9]+$ ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Enter a whole number (0 or more)!"
         echo
         echo -ne "${CYAN}Grace days (default 1, 0 = unlimited): ${NC}"
-        read -r GRACE_DAYS || error "Input cancelled"
+        read -r GRACE_DAYS || { echo; error "Input cancelled"; }
         GRACE_DAYS="${GRACE_DAYS:-1}"
     done
     GRACE_DAYS="${GRACE_DAYS#"${GRACE_DAYS%%[!0]*}"}"
@@ -83,13 +86,14 @@ input_grace_days() {
 
 input_bot_username() {
     echo -ne "${CYAN}Telegram bot for renewals (e.g., @test_bot): ${NC}"
-    read -r BOT_USERNAME || error "Input cancelled"
+    read -r BOT_USERNAME || { echo; error "Input cancelled"; }
     BOT_USERNAME="${BOT_USERNAME#@}"
     while ! [[ "$BOT_USERNAME" =~ ^[A-Za-z0-9_]{4,32}$ ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid bot username!"
         echo
         echo -ne "${CYAN}Telegram bot for renewals (e.g., @test_bot): ${NC}"
-        read -r BOT_USERNAME || error "Input cancelled"
+        read -r BOT_USERNAME || { echo; error "Input cancelled"; }
         BOT_USERNAME="${BOT_USERNAME#@}"
     done
     BOT_USERNAME="@${BOT_USERNAME}"
@@ -609,7 +613,7 @@ main() {
                 exit 0
                 ;;
             3) setup_tg ;;
-            *) echo; error "Invalid option. Please enter 1-3." ;;
+            *) echo; error "Invalid option. Please select an option from the menu." ;;
         esac
     else
         case $CHOICE in
@@ -620,7 +624,7 @@ main() {
                 echo
                 exit 0
                 ;;
-            *) echo; error "Invalid option. Please enter 1-2." ;;
+            *) echo; error "Invalid option. Please select an option from the menu." ;;
         esac
     fi
 }

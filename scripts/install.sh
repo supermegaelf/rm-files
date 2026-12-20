@@ -53,6 +53,7 @@ validate_ip() {
 
 error() {
     echo -e "${RED}${CROSS}${NC} $1" >&2
+    echo >&2
     exit 1
 }
 
@@ -86,7 +87,7 @@ show_main_menu() {
     echo -e "${CYAN}Node version: ${WHITE}${NODE_VERSION}${NC}"
     echo -e "${CYAN}Subscription page version: ${WHITE}${SUBSCRIPTION_PAGE_VERSION}${NC}"
     echo
-    echo -e "${CYAN}Please select installation type:${NC}"
+    echo -e "${CYAN}Please select an option:${NC}"
     echo
     if [ "$NODE_INSTALLED" = true ]; then
         echo -e "${GREEN}1.${NC} Install Panel"
@@ -184,6 +185,7 @@ input_panel_domain() {
     echo -ne "${CYAN}Panel domain (e.g., example.com): ${NC}"
     read PANEL_DOMAIN
     while [[ -z "$PANEL_DOMAIN" ]] || ! validate_domain "$PANEL_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         echo -ne "${CYAN}Panel domain: ${NC}"
@@ -195,6 +197,7 @@ input_sub_domain() {
     echo -ne "${CYAN}Sub domain (e.g., example.com): ${NC}"
     read SUB_DOMAIN
     while [[ -z "$SUB_DOMAIN" ]] || ! validate_domain "$SUB_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         echo -ne "${CYAN}Subscription domain: ${NC}"
@@ -206,6 +209,7 @@ input_selfsteal_domain() {
     echo -ne "${CYAN}Node self-steal domain (e.g., example.com): ${NC}"
     read SELFSTEAL_DOMAIN
     while [[ -z "$SELFSTEAL_DOMAIN" ]] || ! validate_domain "$SELFSTEAL_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         echo -ne "${CYAN}Node self-steal domain (e.g., example.com): ${NC}"
@@ -217,6 +221,7 @@ input_cloudflare_api_key() {
     echo -ne "${CYAN}Cloudflare API Key: ${NC}"
     read CLOUDFLARE_API_KEY
     while [[ -z "$CLOUDFLARE_API_KEY" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Cloudflare API Key cannot be empty!"
         echo
         echo -ne "${CYAN}Cloudflare API Key: ${NC}"
@@ -228,6 +233,7 @@ input_cloudflare_email() {
     echo -ne "${CYAN}Cloudflare Email: ${NC}"
     read CLOUDFLARE_EMAIL
     while [[ -z "$CLOUDFLARE_EMAIL" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Cloudflare Email cannot be empty!"
         echo
         echo -ne "${CYAN}Cloudflare Email: ${NC}"
@@ -243,6 +249,7 @@ input_panel_ip() {
     echo -ne "${CYAN}Panel IP address: ${NC}"
     read PANEL_IP
     while [[ -z "$PANEL_IP" ]] || ! validate_ip "$PANEL_IP"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid IP! Please enter a valid IPv4 address (e.g., 1.2.3.4)."
         echo
         echo -ne "${CYAN}Panel IP address: ${NC}"
@@ -254,6 +261,7 @@ input_node_panel_domain() {
     echo -ne "${CYAN}Panel domain (e.g., example.com): ${NC}"
     read PANEL_NODE_DOMAIN
     while [[ -z "$PANEL_NODE_DOMAIN" ]] || ! validate_domain "$PANEL_NODE_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         echo -ne "${CYAN}Panel domain: ${NC}"
@@ -266,6 +274,7 @@ input_node_api_token() {
     echo -ne "${CYAN}API token (e.g., eyJhbGciOi...): ${NC}"
     read PANEL_NODE_TOKEN
     while [[ -z "$PANEL_NODE_TOKEN" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} API token cannot be empty!"
         echo
         echo -ne "${CYAN}API token (e.g., eyJhbGciOi...): ${NC}"
@@ -277,6 +286,7 @@ input_node_name() {
     echo -ne "${CYAN}Node name (e.g., NL-1, DE-1, FI-1, PL-1, RU-1): ${NC}"
     read NODE_NAME
     while [ "${#NODE_NAME}" -lt 3 ] || [ "${#NODE_NAME}" -gt 30 ]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Node name must be 3 to 30 characters long!"
         echo
         echo -ne "${CYAN}Node name: ${NC}"
@@ -288,6 +298,7 @@ input_node_host_remark() {
     echo -ne "${CYAN}Host remark (e.g., 🇳🇱 Нидерланды, 🇩🇪 Германия, 🇫🇮 Финляндия, 🇵🇱 Польша, 🇷🇺 Россия): ${NC}"
     read HOST_REMARK
     while [[ -z "$HOST_REMARK" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Host remark cannot be empty!"
         echo
         echo -ne "${CYAN}Host remark: ${NC}"
@@ -428,12 +439,14 @@ install_system_packages() {
     
     if ! apt-get update -y > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to update package list"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Installing essential packages"
     if ! apt-get install -y ca-certificates curl jq ufw wget gnupg unzip nano dialog git certbot python3-certbot-dns-cloudflare unattended-upgrades locales dnsutils coreutils grep gawk > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to install required packages"
+        echo
         return 1
     fi
 
@@ -441,6 +454,7 @@ install_system_packages() {
     if ! dpkg -l cron 2>/dev/null | grep -q '^ii'; then
         if ! apt-get install -y cron > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Failed to install cron"
+            echo
             return 1
         fi
     fi
@@ -448,12 +462,14 @@ install_system_packages() {
     if ! systemctl is-active --quiet cron; then
         if ! systemctl start cron > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Not able to start cron. Please start it manually."
+            echo
             return 1
         fi
     fi
     if ! systemctl is-enabled --quiet cron; then
         if ! systemctl enable cron > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Not able to start cron. Please start it manually."
+            echo
             return 1
         fi
     fi
@@ -470,13 +486,15 @@ install_system_packages() {
         fi
     fi
     if ! locale-gen > /dev/null 2>&1 || ! update-locale LANG=en_US.UTF-8 > /dev/null 2>&1; then
-        echo -e "${RED}${CROSS}${NC} Error: Failed to configure locales"
+        echo -e "${RED}${CROSS}${NC} Failed to configure locales"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Checking Docker DNS connectivity"
     if ! curl -s --max-time 5 https://download.docker.com >/dev/null 2>&1; then
-        echo -e "${RED}${CROSS}${NC} Error: Unable to reach download.docker.com. Check your DNS settings."
+        echo -e "${RED}${CROSS}${NC} Unable to reach download.docker.com. Check your DNS settings."
+        echo
         return 1
     fi
 
@@ -485,6 +503,7 @@ install_system_packages() {
         install -m 0755 -d /etc/apt/keyrings
         if ! curl -fsSL https://download.docker.com/linux/ubuntu/gpg | tee /etc/apt/keyrings/docker.asc > /dev/null; then
             echo -e "${RED}${CROSS}${NC} Failed to download Docker GPG key"
+            echo
             return 1
         fi
         chmod a+r /etc/apt/keyrings/docker.asc
@@ -493,6 +512,7 @@ install_system_packages() {
         install -m 0755 -d /etc/apt/keyrings
         if ! curl -fsSL https://download.docker.com/linux/debian/gpg | tee /etc/apt/keyrings/docker.asc > /dev/null; then
             echo -e "${RED}${CROSS}${NC} Failed to download Docker GPG key"
+            echo
             return 1
         fi
         chmod a+r /etc/apt/keyrings/docker.asc
@@ -502,18 +522,21 @@ install_system_packages() {
     echo -e "${GRAY}  ${ARROW}${NC} Updating package list after adding Docker repository"
     if ! apt-get update > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to update package list after adding Docker repository"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Installing Docker packages"
     if ! apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to install Docker"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Verifying Docker installation"
     if ! command -v docker >/dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Docker is not installed"
+        echo
         return 1
     fi
 
@@ -521,6 +544,7 @@ install_system_packages() {
     if ! systemctl is-active --quiet docker; then
         if ! systemctl start docker > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Failed to start Docker"
+            echo
             return 1
         fi
     fi
@@ -529,18 +553,21 @@ install_system_packages() {
     if ! systemctl is-enabled --quiet docker; then
         if ! systemctl enable docker > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Failed to enable Docker auto-start"
+            echo
             return 1
         fi
     fi
 
     if ! docker info >/dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Docker is not working properly"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring UFW firewall"
     if ! ufw allow 22/tcp comment 'SSH' > /dev/null 2>&1 || ! ufw allow 443/tcp comment 'HTTPS' > /dev/null 2>&1 || ! ufw --force enable > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to configure UFW"
+        echo
         return 1
     fi
 
@@ -551,6 +578,7 @@ install_system_packages() {
     echo unattended-upgrades unattended-upgrades/enable_auto_updates boolean true | debconf-set-selections
     if ! dpkg-reconfigure -f noninteractive unattended-upgrades > /dev/null 2>&1 || ! systemctl restart unattended-upgrades > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to configure unattended-upgrades"
+        echo
         return 1
     fi
 
@@ -609,10 +637,10 @@ check_domain() {
 
     if [ -z "$domain_ip" ] || [ -z "$server_ip" ]; then
         if [ "$show_warning" = true ]; then
-            echo -e "${YELLOW}${WARNING}${NC} ${RED}Failed to determine the domain or server IP address.${NC}"
-            printf "${YELLOW}Ensure that the domain %s is correctly configured and points to this server (%s).${NC}\n" "$domain" "$server_ip"
+            echo -e "${YELLOW}${WARNING}${NC} Failed to determine the domain or server IP address."
+            printf "  Ensure that the domain %s is correctly configured and points to this server (%s).\n" "$domain" "$server_ip"
             echo
-            echo -ne "${CYAN}Enter 'y' to continue or 'n' to exit (y/n): ${NC}"
+            echo -ne "${YELLOW}Continue? (y/n): ${NC}"
             read confirm
             confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
             echo
@@ -666,10 +694,10 @@ check_domain() {
             return 0
         else
             if [ "$show_warning" = true ]; then
-                echo -e "${YELLOW}${WARNING}${NC} ${RED}The domain $domain points to a Cloudflare IP ($domain_ip).${NC}"
-                echo -e "${YELLOW}Cloudflare proxying is not allowed for the selfsteal domain. Disable proxying (switch to 'DNS Only').${NC}"
+                echo -e "${YELLOW}${WARNING}${NC} The domain $domain points to a Cloudflare IP ($domain_ip)."
+                echo -e "  Cloudflare proxying is not allowed for the selfsteal domain. Disable proxying (switch to 'DNS Only')."
                 echo
-                echo -ne "${CYAN}Enter 'y' to continue or 'n' to exit (y/n): ${NC}"
+                echo -ne "${YELLOW}Continue? (y/n): ${NC}"
                 read confirm
                 confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
                 echo
@@ -683,10 +711,10 @@ check_domain() {
         fi
     else
         if [ "$show_warning" = true ]; then
-            echo -e "${YELLOW}${WARNING}${NC} ${RED}The domain $domain points to IP address $domain_ip, which differs from this server's IP ($server_ip).${NC}"
-            echo -e "${YELLOW}For proper operation, the domain must point to the current server.${NC}"
+            echo -e "${YELLOW}${WARNING}${NC} The domain $domain points to IP address $domain_ip, which differs from this server's IP ($server_ip)."
+            echo -e "  For proper operation, the domain must point to the current server."
             echo
-            echo -ne "${CYAN}Enter 'y' to continue or 'n' to exit (y/n): ${NC}"
+            echo -ne "${YELLOW}Continue? (y/n): ${NC}"
             read confirm
             confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
             echo
@@ -741,7 +769,7 @@ get_certificates() {
 
     if [[ -z "$CLOUDFLARE_EMAIL" || -z "$CLOUDFLARE_API_KEY" ]]; then
         echo -e "${YELLOW}${WARNING}${NC} Cloudflare credentials not provided. Skipping SSL certificate generation."
-        echo -e "${YELLOW}You can manually obtain certificates later or use existing ones.${NC}"
+        echo -e "  You can manually obtain certificates later or use existing ones."
         return 1
     fi
 
@@ -773,7 +801,8 @@ get_certificates() {
         echo -e "${GRAY}  ${ARROW}${NC} Successfully received certificates for $domain"
     else
         cat /tmp/.certbot.log
-        echo -e "${RED}  ${CROSS}${NC} Failed to generate certificates for $domain"
+        echo -e "${RED}${CROSS}${NC} Failed to generate certificates for $domain"
+        echo
         return 1
     fi
 }
@@ -796,27 +825,32 @@ fix_letsencrypt_structure() {
     local renewal_conf="/etc/letsencrypt/renewal/$domain.conf"
 
     if [ ! -d "$live_dir" ]; then
-        echo -e "${RED}Certificate not found${NC}"
+        echo -e "${RED}${CROSS}${NC} Certificate not found"
+        echo
         return 1
     fi
     if [ ! -d "$archive_dir" ]; then
-        echo -e "${RED}Archive directory not found${NC}"
+        echo -e "${RED}${CROSS}${NC} Archive directory not found"
+        echo
         return 1
     fi
     if [ ! -f "$renewal_conf" ]; then
-        echo -e "${RED}Renewal configuration not found${NC}"
+        echo -e "${RED}${CROSS}${NC} Renewal configuration not found"
+        echo
         return 1
     fi
 
     local conf_archive_dir=$(grep "^archive_dir" "$renewal_conf" | cut -d'=' -f2 | tr -d ' ')
     if [ "$conf_archive_dir" != "$archive_dir" ]; then
-        echo -e "${RED}Archive directory mismatch${NC}"
+        echo -e "${RED}${CROSS}${NC} Archive directory mismatch"
+        echo
         return 1
     fi
 
     local latest_version=$(ls -1 "$archive_dir" | grep -E 'cert[0-9]+.pem' | sort -V | tail -n 1 | sed -E 's/.*cert([0-9]+)\.pem/\1/')
     if [ -z "$latest_version" ]; then
-        echo -e "${RED}Certificate version not found${NC}"
+        echo -e "${RED}${CROSS}${NC} Certificate version not found"
+        echo
         return 1
     fi
 
@@ -825,7 +859,8 @@ fix_letsencrypt_structure() {
         local archive_file="$archive_dir/$file$latest_version.pem"
         local live_file="$live_dir/$file.pem"
         if [ ! -f "$archive_file" ]; then
-            echo -e "${RED}File not found: $archive_file${NC}"
+            echo -e "${RED}${CROSS}${NC} File not found: $archive_file"
+            echo
             return 1
         fi
         if [ -f "$live_file" ] && [ ! -L "$live_file" ]; then
@@ -886,7 +921,8 @@ handle_certificates() {
     if [ "${#missing_domains[@]}" -gt 0 ]; then
         for domain in "${missing_domains[@]}"; do
             if ! get_certificates "$domain"; then
-                echo -e "${RED}Certificate generation failed. Please check your input and DNS settings. $domain${NC}"
+                echo -e "${RED}${CROSS}${NC} Certificate generation failed. Please check your input and DNS settings. $domain"
+                echo
                 return 1
             fi
         done
@@ -938,6 +974,7 @@ make_api_request() {
 
     if [[ "$status" != 2?? ]]; then
         echo -e "${RED}${CROSS}${NC} Panel API $method /${url#http://*/} failed (HTTP $status): $response" >&2
+        echo >&2
         return 1
     fi
     printf '%s' "$response"
@@ -1229,7 +1266,7 @@ get_default_squad() {
         if [[ $uuid =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
             valid_uuids+="$uuid\n"
         else
-            echo -e "${RED}Invalid UUID format: $uuid${NC}" >&2
+            echo -e "${RED}${CROSS}${NC} Invalid UUID format: $uuid" >&2
         fi
     done <<< "$squad_uuids"
 
@@ -1288,7 +1325,7 @@ update_squad() {
 #===============================
 
 randomhtml() {
-    cd /opt/ || { echo "Error unpacking archive"; exit 1; }
+    cd /opt/ || { echo -e "${RED}${CROSS}${NC} Failed to unpack archive"; echo; exit 1; }
 
     rm -f main.zip 2>/dev/null
     rm -rf simple-web-templates-main/ 2>/dev/null
@@ -1309,10 +1346,10 @@ randomhtml() {
         sleep 3
     done
 
-    unzip -o main.zip &>/dev/null || { echo "Error unpacking archive"; exit 1; }
+    unzip -o main.zip &>/dev/null || { echo -e "${RED}${CROSS}${NC} Failed to unpack archive"; echo; exit 1; }
     rm -f main.zip
 
-    cd simple-web-templates-main/ || { echo "Error unpacking archive"; exit 1; }
+    cd simple-web-templates-main/ || { echo -e "${RED}${CROSS}${NC} Failed to unpack archive"; echo; exit 1; }
     rm -rf assets ".gitattributes" "README.md" "_config.yml" 2>/dev/null
 
     mapfile -t templates < <(find . -maxdepth 1 -type d -not -path . | sed 's|./||')
@@ -1356,17 +1393,20 @@ randomhtml() {
 
     if [[ -d "${RandomHTML}" ]]; then
         if [[ ! -d "/var/www/html/" ]]; then
-            mkdir -p "/var/www/html/" || { echo "Failed to create /var/www/html/"; exit 1; }
+            mkdir -p "/var/www/html/" || { echo -e "${RED}${CROSS}${NC} Failed to create /var/www/html/"; echo; exit 1; }
         fi
         rm -rf /var/www/html/*
         cp -a "${RandomHTML}"/. "/var/www/html/"
         echo -e "${GRAY}  ${ARROW}${NC} Template copied to /var/www/html/"
     else
-        echo "Error unpacking archive" && exit 1
+        echo -e "${RED}${CROSS}${NC} Failed to unpack archive"
+        echo
+        exit 1
     fi
 
     if ! grep -rqs --include='*.html' "$random_meta_name" /var/www/html; then
-        echo -e "${RED}Failed to modify HTML files${NC}"
+        echo -e "${RED}${CROSS}${NC} Failed to modify HTML files"
+        echo
         return 1
     fi
 
@@ -1384,11 +1424,14 @@ create_panel() {
     mkdir -p /opt/remnawave && cd /opt/remnawave
 
     if ! check_domain "$PANEL_DOMAIN" true true || ! check_domain "$SUB_DOMAIN" true true; then
-        error "Installation aborted by user"
+        echo -e "${YELLOW}${WARNING}${NC} Installation cancelled" >&2
+        echo >&2
+        exit 1
     fi
 
     if [ "$PANEL_DOMAIN" = "$SUB_DOMAIN" ] || [ "$PANEL_DOMAIN" = "$SELFSTEAL_DOMAIN" ] || [ "$SUB_DOMAIN" = "$SELFSTEAL_DOMAIN" ]; then
-        echo -e "${RED}Error: All domains (panel, subscription, and node) must be unique.${NC}"
+        echo -e "${RED}${CROSS}${NC} All domains (panel, subscription, and node) must be unique."
+        echo
         exit 1
     fi
 
@@ -1704,13 +1747,13 @@ start_panel_services() {
 
 echo -e "${GRAY}  ${ARROW}${NC} Downloading custom sub page"
 wget -O /opt/remnawave/index.html https://raw.githubusercontent.com/supermegaelf/rm-files/main/pages/sub/index.html > /dev/null 2>&1 \
-    || echo -e "${YELLOW}${WARNING}${NC} Failed to download index.html"
+    || echo -e "${YELLOW}  ${WARNING}${NC} Failed to download index.html"
 
 echo -e "${GRAY}  ${ARROW}${NC} Downloading sub page media"
 mkdir -p /opt/remnawave/media
 for f in 01-appstore-profile.png 02-account.png 03-country-row.png 04-kazakhstan.png 05-continue.png 06-terms.png 07-payment-none.png happ-instrukciya-720x1280-web.mp4; do
     wget -O "/opt/remnawave/media/$f" "https://raw.githubusercontent.com/supermegaelf/rm-files/main/pages/sub/media/$f" > /dev/null 2>&1 \
-        || echo -e "${YELLOW}${WARNING}${NC} Failed to download $f"
+        || echo -e "${YELLOW}  ${WARNING}${NC} Failed to download $f"
 done
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring SSL and proxy settings"
@@ -1919,6 +1962,7 @@ EOL
     if ! docker_compose_up; then
         echo -e "${RED}${CROSS}${NC} Failed to start Docker containers:"
         cat /tmp/.compose.log
+        echo
         exit 1
     fi
     echo -e "${GREEN}${CHECK}${NC} Infrastructure set up successfully"
@@ -1986,6 +2030,7 @@ EOL
     if ! docker compose up -d --force-recreate remnawave-subscription-page > /tmp/.compose.log 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to recreate subscription page container:"
         cat /tmp/.compose.log
+        echo
         exit 1
     fi
 
@@ -2012,6 +2057,7 @@ make_panel_api_request() {
     fi
     if ! response=$(curl "${args[@]}" -w $'\n%{http_code}' "${PANEL_NODE_URL}${path}"); then
         echo -e "${RED}${CROSS}${NC} Panel API is not reachable — check the panel domain" >&2
+        echo >&2
         return 1
     fi
     status="${response##*$'\n'}"
@@ -2019,9 +2065,11 @@ make_panel_api_request() {
 
     if [ "$status" = 401 ] || [ "$status" = 403 ]; then
         echo -e "${RED}${CROSS}${NC} Panel API rejected the request (HTTP $status) — check the API token" >&2
+        echo >&2
         return 1
     elif [[ "$status" != 2?? ]]; then
         echo -e "${RED}${CROSS}${NC} Panel API $method $path failed (HTTP $status): $response" >&2
+        echo >&2
         return 1
     fi
     printf '%s' "$response"
@@ -2040,6 +2088,7 @@ fetch_stealconfig_from_panel() {
 
     if [ -z "$STEALCONFIG_UUID" ] || [ "$STEALCONFIG_UUID" = "null" ]; then
         echo -e "${RED}${CROSS}${NC} StealConfig profile not found in panel"
+        echo
         exit 1
     fi
 
@@ -2157,6 +2206,7 @@ create_node_host_in_panel() {
 
     if ! echo "$host_response" | jq -e '.response.uuid' > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to create host: $host_response"
+        echo
         exit 1
     fi
 
@@ -2192,6 +2242,7 @@ update_stealconfig_servernames_for_node() {
 
     if ! echo "$patch_response" | jq -e '.response.uuid' > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to update StealConfig: $patch_response"
+        echo
         exit 1
     fi
 
@@ -2206,7 +2257,9 @@ create_node() {
     mkdir -p /opt/remnanode && cd /opt/remnanode
 
     if ! check_domain "$SELFSTEAL_DOMAIN" true false; then
-        error "Installation aborted by user"
+        echo -e "${YELLOW}${WARNING}${NC} Installation cancelled" >&2
+        echo >&2
+        exit 1
     fi
 
     (
@@ -2340,6 +2393,7 @@ EOL
     if ! docker_compose_up; then
         echo -e "${RED}${CROSS}${NC} Failed to start Docker containers:"
         cat /tmp/.compose.log
+        echo
         exit 1
     fi
     echo -e "${GREEN}${CHECK}${NC} Docker containers started successfully"
@@ -2350,7 +2404,9 @@ EOL
     echo -e "${GREEN}${CHECK}${NC} Camouflage template installed successfully"
     echo
     if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^remnabridge-nginx$"; then
-        echo -e "${CYAN}${INFO}${NC} Bridge server detected, skipping connection check"
+        echo -e "${CYAN}${INFO}${NC} Checking node connection..."
+        echo -e "${GRAY}  ${ARROW}${NC} Bridge server detected"
+        echo -e "${GREEN}${CHECK}${NC} Node connection check skipped"
     else
         echo -e "${CYAN}${INFO}${NC} Checking node connection..."
         local max_attempts=5
@@ -2366,7 +2422,7 @@ EOL
                 echo -e "${GRAY}  ${ARROW}${NC} Node unavailable on attempt $attempt"
                 if [ $attempt -eq $max_attempts ]; then
                     echo -e "${RED}${CROSS}${NC} Node connection failed"
-                    echo -e "${YELLOW}${WARNING}${NC} Check configuration or restart panel"
+                    echo -e "  Check configuration or restart panel"
                     echo
                     exit 1
                 fi
@@ -2389,7 +2445,7 @@ docker_compose_up() {
         if [ $attempt -eq $max_attempts ]; then
             return 1
         fi
-        echo -e "${YELLOW}${WARNING}${NC} Attempt $attempt failed, retrying in 10s..."
+        echo -e "${YELLOW}  ${WARNING}${NC} Attempt $attempt failed, retrying in 10s..."
         sleep 10
         ((attempt++))
     done
@@ -2410,6 +2466,7 @@ list_nodes_from_panel() {
 
     if [ -z "$NODE_COUNT" ] || [ "$NODE_COUNT" = "null" ] || [ "$NODE_COUNT" -eq 0 ]; then
         echo -e "${RED}${CROSS}${NC} No nodes found in panel"
+        echo
         exit 1
     fi
 
@@ -2432,7 +2489,8 @@ find_node_in_panel() {
 
     case "$(jq 'length' <<< "$matches")" in
         0)
-            echo -e "${YELLOW}${WARNING}${NC} Node $SELFSTEAL_DOMAIN not found in panel, only this server will be cleaned up"
+            echo -e "${YELLOW}  ${WARNING}${NC} Node $SELFSTEAL_DOMAIN not found in panel, only this server will be cleaned up"
+            echo -e "${GREEN}${CHECK}${NC} Node lookup complete"
             ;;
         1)
             DELETE_NODE_UUID=$(jq -r '.[0].uuid' <<< "$matches")
@@ -2456,7 +2514,7 @@ select_node_to_delete() {
         name=$(echo "$node" | jq -r '.name')
         local address
         address=$(echo "$node" | jq -r '.address')
-        echo -e "${GREEN}$i.${NC} $name ${GRAY}($address)${NC}"
+        echo -e "${WHITE}$i.${NC} $name ${GRAY}($address)${NC}"
         ((i++))
     done < <(echo "$NODE_LIST_JSON" | jq -c '.[]')
 
@@ -2465,6 +2523,7 @@ select_node_to_delete() {
     read NODE_SELECTION
 
     while ! [[ "$NODE_SELECTION" =~ ^[0-9]+$ ]] || [ "$NODE_SELECTION" -lt 1 ] || [ "$NODE_SELECTION" -gt "$NODE_COUNT" ]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid selection. Enter a number between 1 and $NODE_COUNT."
         echo
         echo -ne "${CYAN}Select node to delete (1-$NODE_COUNT): ${NC}"
@@ -2546,6 +2605,7 @@ remove_domain_from_stealconfig() {
 
     if ! echo "$patch_response" | jq -e '.response.uuid' > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to update StealConfig: $patch_response"
+        echo
         exit 1
     fi
 
@@ -2597,7 +2657,7 @@ delete_node() {
     echo
     if [ -n "$DELETE_NODE_UUID" ]; then
         echo -e "${YELLOW}${WARNING}${NC} You are about to delete node: ${WHITE}$DELETE_NODE_NAME${NC} ${GRAY}($DELETE_NODE_ADDRESS)${NC}"
-        echo -e "${RED}This will remove the node from the panel and clean up this server.${NC}"
+        echo -e "  This will remove the node from the panel and clean up this server."
     else
         echo -e "${YELLOW}${WARNING}${NC} You are about to clean up this server: ${WHITE}$DELETE_NODE_ADDRESS${NC}"
     fi
@@ -2605,14 +2665,14 @@ delete_node() {
     echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
     read -r confirm
     confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
+    echo
     if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-        echo -e "${YELLOW}${WARNING}${NC} Deletion cancelled"
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
         echo
         exit 0
     fi
 
     if [ -n "$DELETE_NODE_UUID" ]; then
-        echo
         echo -e "${GREEN}Removing from panel${NC}"
         echo -e "${GREEN}===================${NC}"
         echo
@@ -2622,9 +2682,9 @@ delete_node() {
         remove_domain_from_stealconfig
         echo
         delete_node_from_panel
+        echo
     fi
 
-    echo
     echo -e "${GREEN}Cleaning up server${NC}"
     echo -e "${GREEN}==================${NC}"
     echo
@@ -2776,6 +2836,7 @@ main() {
             if [ -e /opt/remnawave ]; then
                 echo
                 echo -e "${RED}${CROSS}${NC} /opt/remnawave already exists: the panel is installed or a previous installation did not finish"
+                echo
                 exit 1
             fi
 
@@ -2824,7 +2885,8 @@ main() {
         3)
             if [ "$NODE_INSTALLED" = false ]; then
                 echo
-                echo -e "${YELLOW}${WARNING}${NC} Exiting installation..."
+                echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
                 exit 0
             fi
 
@@ -2837,19 +2899,21 @@ main() {
         4)
             if [ "$NODE_INSTALLED" = false ]; then
                 echo
-                echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-3."
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+                echo
                 exit 1
             fi
 
             echo
-            echo -e "${YELLOW}${WARNING}${NC} Exiting installation..."
+            echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+            echo
             exit 0
             ;;
         *)
-            local max_option=4
-            [ "$NODE_INSTALLED" = false ] && max_option=3
+
             echo
-            echo -e "${RED}${CROSS}${NC} Invalid choice. Please select 1-${max_option}."
+            echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+            echo
             exit 1
             ;;
     esac

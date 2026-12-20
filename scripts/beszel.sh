@@ -73,6 +73,7 @@ validate_hub_public_key() {
 
 error() {
     echo -e "${RED}${CROSS}${NC} $1"
+    echo
     exit 1
 }
 
@@ -143,6 +144,7 @@ read_input() {
     if ! IFS= read -r -e -p "$prompt" input_value; then
         echo
         echo -e "${RED}${CROSS}${NC} Failed to read input"
+        echo
         exit 1
     fi
 
@@ -154,6 +156,7 @@ read_input() {
 input_panel_ip() {
     read_input PANEL_IP "Panel IP address: "
     while [[ -z "$PANEL_IP" ]] || ! validate_ip "$PANEL_IP"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid IP! Please enter a valid IPv4 address (e.g., 1.2.3.4)."
         echo
         read_input PANEL_IP "Panel IP address: "
@@ -163,6 +166,7 @@ input_panel_ip() {
 input_monitor_domain() {
     read_input MONITOR_DOMAIN "Panel monitoring domain (e.g., monitoring.example.com): "
     while [[ -z "$MONITOR_DOMAIN" ]] || ! validate_domain "$MONITOR_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain (e.g., monitoring.example.com)."
         echo
         read_input MONITOR_DOMAIN "Panel monitoring domain: "
@@ -172,6 +176,7 @@ input_monitor_domain() {
 input_hub_domain() {
     read_input HUB_DOMAIN "Panel monitoring domain (e.g., monitoring.example.com): "
     while [[ -z "$HUB_DOMAIN" ]] || ! validate_domain "$HUB_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain (e.g., monitoring.example.com)."
         echo
         read_input HUB_DOMAIN "Panel monitoring domain: "
@@ -232,6 +237,7 @@ input_hub_public_key() {
     echo
     read_input HUB_PUBLIC_KEY "Hub public key (ssh-ed25519 AAAA...): "
     while ! validate_hub_public_key "$HUB_PUBLIC_KEY"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid key! Key must start with 'ssh-ed25519 AAAA...'."
         echo
         read_input HUB_PUBLIC_KEY "Hub public key: "
@@ -318,7 +324,7 @@ create_hub_structure() {
     HUB_CREATED=true
     echo -e "${GRAY}  ${ARROW}${NC} Creating data directory"
     mkdir /opt/beszel/data || return 1
-    echo -e "${GREEN}${CHECK}${NC} Directory structure created!"
+    echo -e "${GREEN}${CHECK}${NC} Directory structure created"
 }
 
 create_hub_docker_compose() {
@@ -338,7 +344,7 @@ services:
       - ./data:/beszel_data
 EOF
 
-    echo -e "${GREEN}${CHECK}${NC} Docker Compose configuration created!"
+    echo -e "${GREEN}${CHECK}${NC} Docker Compose configuration created"
 }
 
 start_hub_container() {
@@ -348,7 +354,7 @@ start_hub_container() {
 
     local result
     if result=$(cd /opt/beszel && docker compose up -d 2>&1); then
-        echo -e "${GREEN}${CHECK}${NC} Beszel Hub started successfully!"
+        echo -e "${GREEN}${CHECK}${NC} Beszel Hub started successfully"
     else
         echo -e "${RED}${CROSS}${NC} Failed to start Beszel Hub"
         printf '%s\n' "$result"
@@ -368,7 +374,7 @@ create_agent_structure() {
     AGENT_CREATED=true
     echo -e "${GRAY}  ${ARROW}${NC} Creating data directory"
     mkdir /opt/beszel-agent/beszel_agent_data || return 1
-    echo -e "${GREEN}${CHECK}${NC} Directory structure created!"
+    echo -e "${GREEN}${CHECK}${NC} Directory structure created"
 }
 
 create_agent_docker_compose() {
@@ -399,7 +405,7 @@ services:
 EOF
     ) || return 1
 
-    echo -e "${GREEN}${CHECK}${NC} Agent Docker Compose configuration created!"
+    echo -e "${GREEN}${CHECK}${NC} Agent Docker Compose configuration created"
 }
 
 start_agent_container() {
@@ -409,7 +415,7 @@ start_agent_container() {
 
     local result
     if result=$(cd /opt/beszel-agent && docker compose up -d 2>&1); then
-        echo -e "${GREEN}${CHECK}${NC} Beszel Agent started successfully!"
+        echo -e "${GREEN}${CHECK}${NC} Beszel Agent started successfully"
     else
         echo -e "${RED}${CROSS}${NC} Failed to start Beszel Agent"
         printf '%s\n' "$result"
@@ -435,7 +441,7 @@ backup_nginx_config() {
         return 1
     fi
 
-    echo -e "${GREEN}${CHECK}${NC} Nginx configuration backed up!"
+    echo -e "${GREEN}${CHECK}${NC} Nginx configuration backed up"
 }
 
 add_beszel_to_nginx() {
@@ -497,7 +503,7 @@ EOF
         return 1
     fi
 
-    echo -e "${GREEN}${CHECK}${NC} Beszel configuration prepared!"
+    echo -e "${GREEN}${CHECK}${NC} Beszel configuration prepared"
 }
 
 restart_nginx_container() {
@@ -548,7 +554,7 @@ EOF
         printf '%s\n' "$result"
         return 1
     fi
-    echo -e "${GREEN}${CHECK}${NC} Nginx restarted successfully!"
+    echo -e "${GREEN}${CHECK}${NC} Nginx restarted successfully"
 }
 
 restore_nginx_config() {
@@ -576,7 +582,7 @@ restore_nginx_config() {
     fi
 
     NGINX_MODIFIED=false
-    echo -e "${GREEN}${CHECK}${NC} Nginx configuration restored!"
+    echo -e "${GREEN}${CHECK}${NC} Nginx configuration restored"
 }
 
 discard_nginx_work_files() {
@@ -651,14 +657,14 @@ verify_panel_installation() {
         return 1
     fi
 
-    echo -e "${GREEN}${CHECK}${NC} Installation verification completed!"
+    echo -e "${GREEN}${CHECK}${NC} Installation verification completed"
 }
 
 display_panel_completion() {
     echo
 
     echo -e "${PURPLE}=========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Installation complete!"
+    echo -e "${GREEN}${CHECK}${NC} Installation complete"
     echo -e "${PURPLE}=========================${NC}"
     echo
 
@@ -680,6 +686,7 @@ display_panel_completion() {
 rollback_panel_installation() {
     echo
     echo -e "${RED}${CROSS}${NC} Installation failed at step: $INSTALL_STEP"
+    echo
     echo -e "${YELLOW}${WARNING}${NC} Starting rollback..."
 
     restore_nginx_config || return 1
@@ -690,11 +697,11 @@ rollback_panel_installation() {
     local failed=false
     if [ "$AGENT_CREATED" = true ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Removing Beszel Agent"
-        remove_compose_project /opt/beszel-agent || failed=true
+        remove_compose_project /opt/beszel-agent || { echo; failed=true; }
     fi
     if [ "$HUB_CREATED" = true ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Removing Beszel Hub"
-        remove_compose_project /opt/beszel || failed=true
+        remove_compose_project /opt/beszel || { echo; failed=true; }
     fi
     if [ "$failed" = true ]; then
         echo -e "${RED}${CROSS}${NC} Rollback incomplete"
@@ -726,7 +733,7 @@ install_panel_beszel() {
     echo -e "${GRAY}  ${ARROW}${NC} Verifying existing Beszel installation"
 
     check_docker_install_paths || return 1
-    echo -e "${GREEN}${CHECK}${NC} System requirements validated!"
+    echo -e "${GREEN}${CHECK}${NC} System requirements validated"
 
     ensure_docker_compose || return 1
 
@@ -751,11 +758,11 @@ install_panel_beszel() {
 
 uninstall_panel_beszel() {
     echo
-    read_input CONFIRM "Uninstall Beszel from the panel and delete the Hub data in /opt/beszel? (y/N): " "$YELLOW"
+    read_input CONFIRM "Uninstall Beszel from the panel and delete the Hub data? (y/n): " "$YELLOW"
 
     if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
         echo
-        echo -e "${CYAN}Uninstallation cancelled.${NC}"
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
         return 0
     fi
 
@@ -791,11 +798,11 @@ uninstall_panel_beszel() {
     remove_compose_project /opt/beszel-agent || return 1
     echo -e "${GRAY}  ${ARROW}${NC} Removing Beszel Hub and its data"
     remove_compose_project /opt/beszel || return 1
-    echo -e "${GREEN}${CHECK}${NC} Docker services removed!"
+    echo -e "${GREEN}${CHECK}${NC} Docker services removed"
 
     echo
     echo -e "${PURPLE}===========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Uninstallation complete!${NC}"
+    echo -e "${GREEN}${CHECK}${NC} Uninstallation complete"
     echo -e "${PURPLE}===========================${NC}"
 }
 
@@ -858,7 +865,7 @@ configure_agent_firewall() {
             echo -e "${RED}${CROSS}${NC} Failed to save the Beszel Agent firewall rule"
             return 1
         fi
-        echo -e "${GREEN}${CHECK}${NC} Firewall rules configured!"
+        echo -e "${GREEN}${CHECK}${NC} Firewall rules configured"
     elif grep -Fxq 'Skipping adding existing rule' <<< "$result"; then
         echo -e "${GREEN}${CHECK}${NC} Existing firewall rule retained"
     else
@@ -898,14 +905,14 @@ verify_node_installation() {
         return 1
     fi
 
-    echo -e "${GREEN}${CHECK}${NC} Installation verification completed!"
+    echo -e "${GREEN}${CHECK}${NC} Installation verification completed"
 }
 
 display_node_completion() {
     echo
 
     echo -e "${PURPLE}=========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Installation complete!"
+    echo -e "${GREEN}${CHECK}${NC} Installation complete"
     echo -e "${PURPLE}=========================${NC}"
     echo
 
@@ -928,6 +935,7 @@ display_node_completion() {
 rollback_node_installation() {
     echo
     echo -e "${RED}${CROSS}${NC} Installation failed at step: $INSTALL_STEP"
+    echo
     echo -e "${YELLOW}${WARNING}${NC} Starting rollback..."
     echo
 
@@ -965,7 +973,7 @@ install_node_beszel() {
     echo -e "${GRAY}  ${ARROW}${NC} Verifying existing Beszel installation"
 
     check_docker_install_paths || return 1
-    echo -e "${GREEN}${CHECK}${NC} System requirements validated!"
+    echo -e "${GREEN}${CHECK}${NC} System requirements validated"
 
     ensure_docker_compose || return 1
 
@@ -983,11 +991,11 @@ install_node_beszel() {
 
 uninstall_node_beszel() {
     echo
-    read_input CONFIRM "Are you sure you want to uninstall Beszel Agent from the node? (y/N): " "$YELLOW"
+    read_input CONFIRM "Are you sure you want to uninstall Beszel Agent from the node? (y/n): " "$YELLOW"
 
     if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
         echo
-        echo -e "${CYAN}Uninstallation cancelled.${NC}"
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
         return 0
     fi
 
@@ -1010,11 +1018,11 @@ uninstall_node_beszel() {
     remove_agent_firewall || return 1
     echo -e "${GRAY}  ${ARROW}${NC} Removing /opt/beszel-agent"
     rm -rf /opt/beszel-agent || return 1
-    echo -e "${GREEN}${CHECK}${NC} Beszel Agent removed!"
+    echo -e "${GREEN}${CHECK}${NC} Beszel Agent removed"
 
     echo
     echo -e "${PURPLE}===========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Uninstallation complete!${NC}"
+    echo -e "${GREEN}${CHECK}${NC} Uninstallation complete"
     echo -e "${PURPLE}===========================${NC}"
 }
 
@@ -1143,7 +1151,7 @@ display_bridge_completion() {
     echo
 
     echo -e "${PURPLE}=========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Installation complete!"
+    echo -e "${GREEN}${CHECK}${NC} Installation complete"
     echo -e "${PURPLE}=========================${NC}"
     echo
 
@@ -1171,6 +1179,7 @@ display_bridge_completion() {
 rollback_bridge_installation() {
     echo
     echo -e "${RED}${CROSS}${NC} Installation failed at step: $INSTALL_STEP"
+    echo
     echo -e "${YELLOW}${WARNING}${NC} Starting rollback..."
     echo
 
@@ -1233,7 +1242,7 @@ install_bridge_beszel() {
     if command -v docker > /dev/null 2>&1; then
         check_docker_install_paths || return 1
     fi
-    echo -e "${GREEN}${CHECK}${NC} System requirements validated!"
+    echo -e "${GREEN}${CHECK}${NC} System requirements validated"
 
     if ! bridge_install_step "Downloading binary" download_bridge_agent ||
         ! bridge_install_step "Creating directory" create_bridge_agent_dir ||
@@ -1250,11 +1259,11 @@ install_bridge_beszel() {
 
 uninstall_bridge_beszel() {
     echo
-    read_input CONFIRM "Are you sure you want to uninstall Beszel Agent from the bridge? (y/N): " "$YELLOW"
+    read_input CONFIRM "Are you sure you want to uninstall Beszel Agent from the bridge? (y/n): " "$YELLOW"
 
     if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
         echo
-        echo -e "${CYAN}Uninstallation cancelled.${NC}"
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
         return 0
     fi
 
@@ -1279,11 +1288,11 @@ uninstall_bridge_beszel() {
         echo -e "${RED}${CROSS}${NC} Failed to remove Beszel Agent files or reload systemd"
         return 1
     fi
-    echo -e "${GREEN}${CHECK}${NC} Beszel Agent removed!"
+    echo -e "${GREEN}${CHECK}${NC} Beszel Agent removed"
 
     echo
     echo -e "${PURPLE}===========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Uninstallation complete!${NC}"
+    echo -e "${GREEN}${CHECK}${NC} Uninstallation complete"
     echo -e "${PURPLE}===========================${NC}"
 }
 
@@ -1296,7 +1305,7 @@ show_main_menu() {
     local node_installed="$2"
     local bridge_installed="$3"
 
-    echo -e "${CYAN}Please select an action:${NC}"
+    echo -e "${CYAN}Please select an option:${NC}"
     echo
 
     if [ "$panel_installed" = true ]; then
@@ -1327,7 +1336,7 @@ handle_user_choice() {
     local bridge_installed="$3"
 
     while true; do
-        read_input CHOICE "Enter your choice (1-4): "
+        read_input CHOICE "Enter your choice: "
 
         case $CHOICE in
             1)
@@ -1355,11 +1364,15 @@ handle_user_choice() {
                 return $?
                 ;;
             4)
-                echo -e "${CYAN}Goodbye!${NC}"
+                echo
+                echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
                 exit 0
                 ;;
             *)
-                echo -e "${RED}${CROSS}${NC} Invalid choice. Please enter 1, 2, 3, or 4."
+                echo
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+                echo
                 ;;
         esac
     done

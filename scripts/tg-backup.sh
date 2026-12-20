@@ -89,14 +89,13 @@ load_credentials() {
         echo -e "${GRAY}  ${ARROW}${NC} Shop Bot: not found, skipping"
     fi
 
-    echo -e "${GREEN}${CHECK}${NC} Credentials loaded."
-    echo
+    echo -e "${GREEN}${CHECK}${NC} Credentials loaded"
 }
 
 configure_backup() {
     echo
     echo -e "${PURPLE}====================${NC}"
-    echo -e "${NC}REMNAWAVE TG BACKUP${NC}"
+    echo -e "${WHITE}REMNAWAVE TG BACKUP${NC}"
     echo -e "${PURPLE}====================${NC}"
     echo
 
@@ -104,6 +103,7 @@ configure_backup() {
 
     if [ -t 0 ] && ([ -z "$TG_BOT_TOKEN" ] || [ -z "$TG_CHAT_ID" ]); then
 
+        echo
         echo -ne "${CYAN}Telegram Bot Token: ${NC}"
         read TG_BOT_TOKEN
 
@@ -113,10 +113,12 @@ configure_backup() {
 
         if [[ ! "$TG_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]]; then
             echo -e "${RED}${CROSS}${NC} Invalid Telegram Bot Token format"
+            echo
             exit 1
         fi
         if [[ ! "$TG_CHAT_ID" =~ ^-?[0-9]+$ ]]; then
             echo -e "${RED}${CROSS}${NC} Invalid Telegram Chat ID format"
+            echo
             exit 1
         fi
 
@@ -131,8 +133,7 @@ configure_backup() {
             echo "0 */1 * * * root /bin/bash /root/scripts/backup.sh >/dev/null 2>&1" | tee -a /etc/crontab > /dev/null 2>&1
         fi
 
-        echo -e "${GREEN}${CHECK}${NC} Configuration saved successfully!"
-        echo
+        echo -e "${GREEN}${CHECK}${NC} Configuration saved successfully"
     fi
 }
 
@@ -163,6 +164,7 @@ validate_configuration() {
 #================
 
 prepare_system() {
+    echo
     echo -e "${GREEN}System Preparation${NC}"
     echo -e "${GREEN}==================${NC}"
     echo
@@ -211,7 +213,7 @@ check_containers() {
         echo -e "${GRAY}  ${ARROW}${NC} No shop database container found"
     fi
 
-    echo -e "${GREEN}${CHECK}${NC} Docker containers validated!"
+    echo -e "${GREEN}${CHECK}${NC} Docker containers validated"
 }
 
 create_database_backup() {
@@ -285,7 +287,7 @@ create_archive() {
         error_exit "Failed to create backup archive"
     fi
 
-    echo -e "${GREEN}${CHECK}${NC} Backup archive created successfully!"
+    echo -e "${GREEN}${CHECK}${NC} Backup archive created successfully"
 }
 
 send_file_to_telegram() {
@@ -317,8 +319,8 @@ send_file_to_telegram() {
 
     local error_desc
     error_desc=$(echo "$response" | grep -o '"description":"[^"]*"' | cut -d'"' -f4)
-    echo -e "${RED}${CROSS}${NC} Failed to send ${filename}"
-    [ -n "$error_desc" ] && echo -e "${YELLOW}${WARNING}${NC} Error: ${error_desc}"
+    echo -e "${YELLOW}  ${WARNING}${NC} Failed to send ${filename}"
+    [ -n "$error_desc" ] && echo -e "    ${error_desc}"
     return 1
 }
 
@@ -336,7 +338,7 @@ send_to_telegram() {
 
     if [ -f "$SHOP_SQL_FILE" ]; then
         if ! send_file_to_telegram "$SHOP_SQL_FILE"; then
-            echo -e "${YELLOW}${WARNING}${NC} Failed to send shop database backup"
+            echo -e "${YELLOW}  ${WARNING}${NC} Failed to send shop database backup"
         fi
     fi
 
