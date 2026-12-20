@@ -29,6 +29,9 @@ SHIM_COMPOSE="${SHIM_DIR}/docker-compose.yml"
 SUB_PREFIX="sub"
 SWAP_STATUSES="expired,limited"
 
+#=======================
+# VALIDATION AND CHECKS
+#=======================
 error() {
     echo -e "${RED}${CROSS}${NC} $1"
     exit 1
@@ -49,6 +52,9 @@ check_prerequisites() {
     command -v flock > /dev/null 2>&1 || error "flock is not installed"
 }
 
+#=================
+# INPUT FUNCTIONS
+#=================
 input_service_shortuuid() {
     echo -ne "${CYAN}TG service shortUuid: ${NC}"
     read -r SERVICE_SHORT_UUID || error "Input cancelled"
@@ -89,6 +95,9 @@ input_bot_username() {
     BOT_USERNAME="@${BOT_USERNAME}"
 }
 
+#=================
+# COMPOSE HELPERS
+#=================
 select_compose_file() {
     SHIM_FILE="$SHIM_COMPOSE"
     if [ -f "$COMPOSE_OVERRIDE" ]; then
@@ -139,6 +148,9 @@ check_service_subscription() {
     fi
 }
 
+#====================
+# SHIM CONFIGURATION
+#====================
 deploy_shim() {
     echo -e "${CYAN}${INFO}${NC} Deploying subscription shim..."
 
@@ -443,6 +455,9 @@ EOF
     chmod 600 "$STATE_FILE" || error "Failed to protect shim state"
 }
 
+#=====================
+# INSTALL AND REMOVAL
+#=====================
 install_tg() {
     echo
     echo -e "${GREEN}Deploying telegram fallback${NC}"
@@ -514,6 +529,9 @@ remove_tg() {
     echo
 }
 
+#====================
+# MENU AND SCENARIOS
+#====================
 show_main_menu() {
     SHIM_INSTALLED=false
     [ -f "$SHIM_FILE" ] && SHIM_INSTALLED=true
@@ -567,6 +585,9 @@ confirm_removal() {
     remove_tg
 }
 
+#==================
+# MAIN ENTRY POINT
+#==================
 main() {
     exec < /dev/tty || error "Interactive terminal required"
     check_root
