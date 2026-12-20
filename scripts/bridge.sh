@@ -71,6 +71,7 @@ validate_nodes() {
 
 error() {
     echo -e "${RED}${CROSS}${NC} $1"
+    echo
     exit 1
 }
 
@@ -252,17 +253,17 @@ configure_firewall() {
     case "$status" in
         'Status: active'*)
             if ! can_configure_ufw "$ssh_ports"; then
-                echo -e "${YELLOW}${WARNING}${NC} Existing UFW rules or settings require review. HTTPS rule skipped."
+                echo -e "${YELLOW}  ${WARNING}${NC} Existing UFW rules or settings require review. HTTPS rule skipped."
                 return 0
             fi
             ;;
         'Status: inactive'*)
             if ! can_configure_ufw "$ssh_ports"; then
-                echo -e "${YELLOW}${WARNING}${NC} Existing UFW rules or settings require review. UFW remains inactive."
+                echo -e "${YELLOW}  ${WARNING}${NC} Existing UFW rules or settings require review. UFW remains inactive."
                 return 0
             fi
             if [ -z "$ssh_ports" ] || ! can_enable_ufw "$ssh_ports"; then
-                echo -e "${YELLOW}${WARNING}${NC} Existing services, network settings or ingress rules require review. UFW remains inactive."
+                echo -e "${YELLOW}  ${WARNING}${NC} Existing services, network settings or ingress rules require review. UFW remains inactive."
                 return 0
             fi
             while IFS= read -r ssh_port; do
@@ -337,8 +338,8 @@ install_system_packages() {
         echo -e "${CYAN}Ensure this bridge accepts incoming TCP connections on port 443.${NC}"
         echo
         read_input confirm "Is the bridge firewall configured? (y/n): " "$YELLOW"
-        echo
         if [[ "$confirm" != y && "$confirm" != Y ]]; then
+            echo
             error "Bridge firewall verification pending. Retry Setup bridge."
         fi
     fi
@@ -479,6 +480,7 @@ read_input() {
     if ! IFS= read -r -e -p "$prompt" input_value; then
         echo
         echo -e "${RED}${CROSS}${NC} Failed to read input"
+        echo
         exit 1
     fi
 
@@ -490,6 +492,7 @@ read_input() {
 input_panel_url() {
     read_input PANEL_DOMAIN "Panel domain (e.g., example.com): "
     while [[ -z "$PANEL_DOMAIN" ]] || ! validate_domain "$PANEL_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         read_input PANEL_DOMAIN "Panel domain: "
@@ -505,6 +508,7 @@ input_api_token() {
         if [[ "$API_TOKEN" =~ ^[a-zA-Z0-9._~+/-]+=*$ ]]; then
             return 0
         fi
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid API token"
         echo
     done
@@ -513,6 +517,7 @@ input_api_token() {
 input_node_domain() {
     read_input NODE_DOMAIN "Node self-steal domain (e.g., example.com): "
     while [[ -z "$NODE_DOMAIN" ]] || ! validate_domain "$NODE_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         read_input NODE_DOMAIN "Node selfsteal domain: "
@@ -542,6 +547,7 @@ input_node_ip() {
         if validate_ip "$NODE_IP" && route=$(ip -4 route get "$NODE_IP" 2>/dev/null) && [[ "$route" != local\ * ]]; then
             return 0
         fi
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid IP! Please enter a valid IPv4 address (e.g., 1.2.3.4)."
         echo
     done
@@ -602,16 +608,19 @@ make_api_request() {
     if ! response=$(printf 'Authorization: Bearer %s\n' "$API_TOKEN" |
         curl "${args[@]}" -w $'\n%{http_code}' "${PANEL_URL}${path}"); then
         echo -e "${RED}${CROSS}${NC} Panel API is not reachable" >&2
+        echo >&2
         return 1
     fi
     status="${response##*$'\n'}"
     response="${response%$'\n'*}"
     if [[ "$status" = 401 || "$status" = 403 ]]; then
         echo -e "${RED}${CROSS}${NC} Panel API rejected the token (HTTP $status)" >&2
+        echo >&2
         return 2
     fi
     if [[ "$status" != 2?? ]]; then
         echo -e "${RED}${CROSS}${NC} Panel API $method $path failed (HTTP $status)" >&2
+        echo >&2
         return 1
     fi
     printf '%s' "$response"
@@ -933,6 +942,7 @@ print_restrict_commands() {
 
     echo -e "${CYAN}After refreshing the subscription and checking the connection through the bridge,${NC}"
     echo -e "${CYAN}on \"${remark}\" node (${node_ip}), allow port 443 only from this bridge:${NC}"
+    echo
     echo -e "${WHITE}ufw allow from ${bridge_ip} to any port 443 proto tcp comment 'Bridge' &&${NC}"
     echo -e "${WHITE}ufw delete allow 443/tcp${NC}"
 }
@@ -943,6 +953,7 @@ print_reopen_commands() {
     local bridge_ip=$3
 
     echo -e "${CYAN}On \"${remark}\" node (${node_ip}), reopen port 443 for direct access:${NC}"
+    echo
     echo -e "${WHITE}ufw allow 443/tcp comment 'HTTPS' &&${NC}"
     echo -e "${WHITE}ufw delete allow from ${bridge_ip} to any port 443 proto tcp${NC}"
 }
@@ -1039,6 +1050,9 @@ add_node() {
         fi
     done < "$NODES_FILE"
 
+    echo
+    echo -e "${GREEN}Configuring bridge${NC}"
+    echo -e "${GREEN}==================${NC}"
     echo
     echo -e "${CYAN}${INFO}${NC} Adding node..."
     echo -e "${GRAY}  ${ARROW}${NC} Checking node and panel host"
@@ -1158,7 +1172,7 @@ remove_node() {
     local node_domains=()
     local domain node_ip bridge_ip original_host
     while IFS=: read -r domain node_ip bridge_ip original_host || [ -n "$domain" ]; do
-        echo -e "${WHITE}${i}.${NC} ${domain} ${ARROW} ${node_ip} (bridge IP: ${bridge_ip})"
+        echo -e "${WHITE}${i}.${NC} ${domain} ${ARROW} ${node_ip} ${GRAY}(bridge IP: ${bridge_ip})${NC}"
         node_domains+=("$domain")
         i=$((i + 1))
     done < "$NODES_FILE"
@@ -1273,7 +1287,6 @@ remove_bridge() {
     fi
     load_credentials
 
-    echo
     echo -e "${GREEN}Restoring hosts${NC}"
     echo -e "${GREEN}===============${NC}"
     echo
@@ -1315,7 +1328,7 @@ main() {
                 read_input confirm "Are you sure? (y/n): " "$YELLOW"
                 echo
                 if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-                    echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+                    echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
                     echo
                     exit 0
                 fi
@@ -1324,11 +1337,13 @@ main() {
             4)
                 echo
                 echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
                 exit 0
                 ;;
             *)
                 echo
-                echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-4."
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+                echo
                 exit 1
                 ;;
         esac
@@ -1356,11 +1371,13 @@ main() {
             2)
                 echo
                 echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
                 exit 0
                 ;;
             *)
                 echo
-                echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-2."
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+                echo
                 exit 1
                 ;;
         esac

@@ -61,15 +61,14 @@ perform_uninstall() {
         exit 0
     fi
 
-    echo -ne "${YELLOW}Are you sure you want to continue? (y/N): ${NC}"
+    echo -ne "${YELLOW}Are you sure you want to continue? (y/n): ${NC}"
     read -r CONFIRM
-
+    echo
     if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
-        echo -e "${CYAN}Uninstallation cancelled.${NC}"
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
+        echo
         exit 0
     fi
-
-    echo
     info "Stopping WARP service..."
     echo -e "${GRAY}  ${ARROW}${NC} Stopping wg-quick@warp"
     systemctl stop wg-quick@warp 2>/dev/null
@@ -97,7 +96,7 @@ perform_uninstall() {
 
     echo
     echo -e "${PURPLE}===========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Uninstallation complete!"
+    echo -e "${GREEN}${CHECK}${NC} Uninstallation complete"
     echo -e "${PURPLE}===========================${NC}"
     echo
     exit 0
@@ -153,6 +152,9 @@ restore_dns() {
 }
 
 cleanup_on_exit() {
+    if [ -n "$SHOW_LOG_HINT" ] && [ ! -f /etc/resolv.conf.backup ]; then
+        echo
+    fi
     restore_dns
     if [ -n "$SHOW_LOG_HINT" ] && [ -f "$LOG_FILE" ]; then
         echo -e "${WHITE}View log for details:${NC}"
@@ -345,7 +347,7 @@ start_warp() {
     
     if [[ "$curl_result" == "plus" ]]; then
         echo -e "${GRAY}  ${ARROW}${NC} Response: warp=plus"
-        ok "WARP+ is active!"
+        ok "WARP+ is active"
     elif [[ "$curl_result" == "on" ]]; then
         echo -e "${GRAY}  ${ARROW}${NC} Response: warp=on"
         ok "WARP connection confirmed"
@@ -363,7 +365,7 @@ start_warp() {
 
 display_completion_info() {
     echo -e "${PURPLE}=========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Installation complete!"
+    echo -e "${GREEN}${CHECK}${NC} Installation complete"
     echo -e "${PURPLE}=========================${NC}"
     echo
     echo -e "${CYAN}WARP Interface:${NC} ${WHITE}warp${NC}"
@@ -400,6 +402,7 @@ show_status() {
         error_exit "This script must be run as root"
     fi
 
+    info "Checking WARP service..."
     if systemctl is-active wg-quick@warp &>/dev/null; then
         ok "Service is running"
     else
@@ -407,8 +410,8 @@ show_status() {
     fi
 
     echo
-    info "Interface details..."
-    wg show warp 2>/dev/null || echo -e "${GRAY}  No interface data${NC}"
+    echo -e "${CYAN}Interface details:${NC}"
+    wg show warp 2>/dev/null || warn "No interface data"
 
     echo
     info "Checking IP via WARP..."
@@ -420,6 +423,7 @@ show_status() {
         country=$(echo "$ip_info" | grep '"country"' | cut -d'"' -f4)
         city=$(echo "$ip_info" | grep '"city"' | cut -d'"' -f4)
         echo -e "${GRAY}  ${ARROW}${NC} IP: ${WHITE}$ip${NC} — $city, $country"
+        ok "WARP IP received"
     else
         warn "Could not reach ipinfo.io via WARP"
     fi
@@ -448,16 +452,16 @@ show_main_menu() {
     echo -e "${WHITE}WARP-WGCF MANAGER${NC}"
     echo -e "${PURPLE}==================${NC}"
     echo
-    echo -e "${CYAN}Please select an action:${NC}"
+    echo -e "${CYAN}Please select an option:${NC}"
     echo
 
     if is_installed; then
-        echo -e "${GREEN}1.${NC} Status"
-        echo -e "${YELLOW}2.${NC} Uninstall"
-        echo -e "${RED}3.${NC} Exit"
+        echo -e "${WHITE}1.${NC} Status"
+        echo -e "${RED}2.${NC} Uninstall"
+        echo -e "${YELLOW}3.${NC} Exit"
     else
         echo -e "${GREEN}1.${NC} Install"
-        echo -e "${RED}2.${NC} Exit"
+        echo -e "${YELLOW}2.${NC} Exit"
     fi
     echo
 }
@@ -465,7 +469,7 @@ show_main_menu() {
 handle_user_choice() {
     if is_installed; then
         while true; do
-            echo -ne "${CYAN}Enter your choice (1-3): ${NC}"
+            echo -ne "${CYAN}Enter your choice: ${NC}"
             read CHOICE
             case $CHOICE in
                 1)
@@ -477,17 +481,21 @@ handle_user_choice() {
                     break
                     ;;
                 3)
-                    echo -e "${CYAN}Goodbye!${NC}"
+                    echo
+                    echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                    echo
                     exit 0
                     ;;
                 *)
-                    echo -e "${RED}${CROSS}${NC} Invalid choice. Please enter 1, 2, or 3."
+                    echo
+                    echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+                    echo
                     ;;
             esac
         done
     else
         while true; do
-            echo -ne "${CYAN}Enter your choice (1-2): ${NC}"
+            echo -ne "${CYAN}Enter your choice: ${NC}"
             read CHOICE
             case $CHOICE in
                 1)
@@ -495,11 +503,15 @@ handle_user_choice() {
                     break
                     ;;
                 2)
-                    echo -e "${CYAN}Goodbye!${NC}"
+                    echo
+                    echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                    echo
                     exit 0
                     ;;
                 *)
-                    echo -e "${RED}${CROSS}${NC} Invalid choice. Please enter 1 or 2."
+                    echo
+                    echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+                    echo
                     ;;
             esac
         done
@@ -524,15 +536,14 @@ perform_installation() {
     if [ -f "/etc/wireguard/warp.conf" ]; then
         warn "WARP appears to be already installed."
         echo
-        echo -ne "${YELLOW}Do you want to reinstall? (y/N): ${NC}"
+        echo -ne "${YELLOW}Do you want to reinstall? (y/n): ${NC}"
         read -r REINSTALL
-        
+        echo
         if [[ ! "$REINSTALL" =~ ^[Yy]$ ]]; then
-            echo -e "${CYAN}Installation cancelled.${NC}"
+            echo -e "${YELLOW}${WARNING}${NC} Installation cancelled"
+            echo
             exit 0
         fi
-        
-        echo
         info "Stopping existing WARP installation..."
         echo -e "${GRAY}  ${ARROW}${NC} Stopping wg-quick@warp service"
         systemctl stop wg-quick@warp 2>/dev/null
@@ -548,7 +559,11 @@ perform_installation() {
     register_warp
     create_warp_config
     start_warp
-    restore_dns
+    if [ -f /etc/resolv.conf.backup ]; then
+        restore_dns
+    else
+        echo
+    fi
     display_completion_info
 }
 

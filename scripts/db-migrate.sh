@@ -30,7 +30,6 @@ readonly EXCLUDE_PATTERNS="*.log *.tmp .git"
 #==================
 
 error() {
-    echo
     echo -e "${RED}${CROSS}${NC} $1"
     echo
     exit 1
@@ -45,13 +44,13 @@ show_header() {
 }
 
 show_menu() {
-    echo -e "${CYAN}Please select action:${NC}"
+    echo -e "${CYAN}Please select an option:${NC}"
     echo
     echo -e "${GREEN}1.${NC} Backup"
     echo -e "${GREEN}2.${NC} Restore"
-    echo -e "${RED}3.${NC} Exit"
+    echo -e "${YELLOW}3.${NC} Exit"
     echo
-    echo -ne "${CYAN}Enter your choice (1, 2, or 3): ${NC}"
+    echo -ne "${CYAN}Enter your choice: ${NC}"
 }
 
 #=================
@@ -81,7 +80,7 @@ do_backup() {
        ! docker container inspect -f '{{.State.Running}}' "$DB_CONTAINER" 2>/dev/null | grep -q "true"; then
         error "Container ${DB_CONTAINER} is not running."
     fi
-    echo -e "${GREEN}${CHECK}${NC} Container is running."
+    echo -e "${GREEN}${CHECK}${NC} Container is running"
     echo
     echo -e "${CYAN}${INFO}${NC} Dumping database..."
     local db_user
@@ -98,7 +97,7 @@ do_backup() {
         error "Database dump failed."
     fi
     rm -f "$error_log"
-    echo -e "${GREEN}${CHECK}${NC} Database dumped."
+    echo -e "${GREEN}${CHECK}${NC} Database dumped"
     echo
     echo -e "${CYAN}${INFO}${NC} Archiving panel directory..."
     echo -e "${GRAY}  ${ARROW}${NC} Source: ${PANEL_DIR}"
@@ -112,7 +111,7 @@ do_backup() {
     if [[ $tar_exit -gt 1 ]]; then
         error "Directory archiving failed."
     fi
-    echo -e "${GREEN}${CHECK}${NC} Directory archived."
+    echo -e "${GREEN}${CHECK}${NC} Directory archived"
     echo
     echo -e "${CYAN}${INFO}${NC} Creating final archive..."
     echo -e "${GRAY}  ${ARROW}${NC} File: ./${archive_name}"
@@ -125,7 +124,7 @@ do_backup() {
 
     local size
     size=$(du -sh "./$archive_name" 2>/dev/null | cut -f1)
-    echo -e "${GREEN}${CHECK}${NC} Backup created."
+    echo -e "${GREEN}${CHECK}${NC} Backup created"
 
     echo
     echo -e "${PURPLE}==================${NC}"
@@ -161,13 +160,12 @@ do_restore() {
     echo
     echo -ne "${YELLOW}Are you sure you want to continue? (y/n): ${NC}"
     read -r confirm < /dev/tty
-
+    echo
     if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-        echo -e "${RED}${CROSS}${NC} Restore aborted by user"
+        echo -e "${YELLOW}${WARNING}${NC} Restoration cancelled"
+        echo
         exit 1
     fi
-
-    echo
 
     local work_dir
     work_dir=$(mktemp -d)
@@ -184,7 +182,7 @@ do_restore() {
 
     [[ -n "$db_dump" ]]    || error "Database dump not found in backup."
     [[ -n "$dir_archive" ]] || error "Directory archive not found in backup."
-    echo -e "${GREEN}${CHECK}${NC} Archive extracted."
+    echo -e "${GREEN}${CHECK}${NC} Archive extracted"
     echo
     echo -e "${CYAN}${INFO}${NC} Stopping containers..."
     if [[ -d "$PANEL_DIR" ]]; then
@@ -192,7 +190,7 @@ do_restore() {
         cd "$PANEL_DIR" && docker compose down 2>/dev/null || true
         cd /
     fi
-    echo -e "${GREEN}${CHECK}${NC} Containers stopped."
+    echo -e "${GREEN}${CHECK}${NC} Containers stopped"
     echo
     echo -e "${CYAN}${INFO}${NC} Replacing panel directory..."
     echo -e "${GRAY}  ${ARROW}${NC} Target: ${PANEL_DIR}"
@@ -206,12 +204,12 @@ do_restore() {
     local extracted_subdir
     extracted_subdir=$(find "$extract_dir" -mindepth 1 -maxdepth 1 -type d | head -n 1)
     cp -rf "$extracted_subdir"/. "$PANEL_DIR/"
-    echo -e "${GREEN}${CHECK}${NC} Directory restored."
+    echo -e "${GREEN}${CHECK}${NC} Directory restored"
     echo
     echo -e "${CYAN}${INFO}${NC} Removing old database volume..."
     echo -e "${GRAY}  ${ARROW}${NC} Volume: remnawave-db-data"
     docker volume rm remnawave-db-data > /dev/null 2>&1 || true
-    echo -e "${GREEN}${CHECK}${NC} Volume removed."
+    echo -e "${GREEN}${CHECK}${NC} Volume removed"
     echo
     echo -e "${CYAN}${INFO}${NC} Starting database container..."
     echo -e "${GRAY}  ${ARROW}${NC} Container: ${DB_CONTAINER}"
@@ -224,7 +222,7 @@ do_restore() {
         error "Failed to start database container."
     fi
     rm -f "$up_log"
-    echo -e "${GREEN}${CHECK}${NC} Database container started."
+    echo -e "${GREEN}${CHECK}${NC} Database container started"
     echo
     echo -e "${CYAN}${INFO}${NC} Waiting for database to become healthy..."
     echo -e "${GRAY}  ${ARROW}${NC} Container: ${DB_CONTAINER}"
@@ -236,7 +234,7 @@ do_restore() {
             error "Database did not become healthy after 2 minutes."
         fi
     done
-    echo -e "${GREEN}${CHECK}${NC} Database is healthy."
+    echo -e "${GREEN}${CHECK}${NC} Database is healthy"
     echo
     echo -e "${CYAN}${INFO}${NC} Restoring database dump..."
     local db_user db_name
@@ -251,10 +249,11 @@ do_restore() {
         echo -e "${RED}${CROSS}${NC} Restore errors:"
         cat "$restore_log"
         rm -f "$restore_log"
+        echo
         error "Database restore failed."
     fi
     rm -f "$restore_log"
-    echo -e "${GREEN}${CHECK}${NC} Database restored."
+    echo -e "${GREEN}${CHECK}${NC} Database restored"
     echo
     echo -e "${CYAN}${INFO}${NC} Starting all containers..."
     echo -e "${GRAY}  ${ARROW}${NC} Directory: ${PANEL_DIR}"
@@ -265,7 +264,7 @@ do_restore() {
         error "Failed to start containers."
     fi
     rm -f "$up_log"
-    echo -e "${GREEN}${CHECK}${NC} All containers started."
+    echo -e "${GREEN}${CHECK}${NC} All containers started"
 
     trap - EXIT
     rm -rf "$work_dir"
@@ -300,13 +299,22 @@ case "${1:-}" in
         case "$choice" in
             1) do_backup ;;
             2) do_restore ;;
-            3) exit 0 ;;
-            *) echo -e "${RED}${CROSS}${NC} Invalid choice"; exit 1 ;;
+            3)
+                echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
+                exit 0
+                ;;
+            *)
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+                echo
+                exit 1
+                ;;
         esac
         ;;
     *)
         echo -e "${RED}${CROSS}${NC} Unknown command: $1"
         echo -e "${CYAN}Usage:${NC} $0 {backup|restore [file]}"
+        echo
         exit 1
         ;;
 esac

@@ -140,6 +140,7 @@ read_input() {
 input_panel_url() {
     read_input PANEL_DOMAIN "Panel domain (e.g., example.com): "
     while [[ -z "$PANEL_DOMAIN" ]] || ! validate_domain "$PANEL_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         read_input PANEL_DOMAIN "Panel domain: "
@@ -150,6 +151,7 @@ input_panel_url() {
 input_api_token() {
     read_input API_TOKEN "API token (e.g., eyJhbGciOi...): "
     while [[ -z "$API_TOKEN" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} API token cannot be empty!"
         echo
         read_input API_TOKEN "API token (e.g., eyJhbGciOi...): "
@@ -159,6 +161,7 @@ input_api_token() {
 input_node_domain() {
     read_input NODE_DOMAIN "Node self-steal domain (e.g., example.com): "
     while [[ -z "$NODE_DOMAIN" ]] || ! validate_domain "$NODE_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         read_input NODE_DOMAIN "Node selfsteal domain: "
@@ -176,6 +179,7 @@ get_bridge_ip() {
 input_node_ip() {
     read_input NODE_IP "Node IP address: "
     while [[ -z "$NODE_IP" ]] || ! validate_ip "$NODE_IP"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid IP! Please enter a valid IPv4 address (e.g., 1.2.3.4)."
         echo
         read_input NODE_IP "Node IP address: "
@@ -839,6 +843,7 @@ finish_bridge_run() {
     if ! restore_bridge_nginx; then
         cat "$COMMAND_LOG" >> "$DIR_BRIDGE/errors.log"
         echo -e "${RED}${CROSS}${NC} Failed to restore Nginx. Run this script again to retry. See $DIR_BRIDGE/errors.log"
+        echo
         status=1
     fi
     rm -f -- "$COMMAND_LOG"
@@ -859,6 +864,7 @@ input_cloudflare_credentials() {
 
     read_input CERT_EMAIL "Cloudflare Email: "
     while [ -z "$CERT_EMAIL" ]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Cloudflare Email cannot be empty!"
         echo
         read_input CERT_EMAIL "Cloudflare Email: "
@@ -866,6 +872,7 @@ input_cloudflare_credentials() {
     local api_key
     read_input api_key "Cloudflare API Key: "
     while [ -z "$api_key" ]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Cloudflare API Key cannot be empty!"
         echo
         read_input api_key "Cloudflare API Key: "
@@ -1639,7 +1646,7 @@ restore_exit() {
             if [ "$full_removal" = true ]; then
                 rm -f -- "$BRIDGE_REMOVAL_FILE" || error "Failed to cancel bridge removal"
             fi
-            echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+            echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
             echo
             exit 0
         fi
@@ -1723,7 +1730,7 @@ remove_node() {
     echo
     for file in "$DIR_BRIDGE"/nodes/*/route.json; do
         [ -f "$file" ] || continue
-        echo -e "${WHITE}${i}.${NC} $(jq -r '.domain + " → " + .ip' "$file") (bridge IP: ${BRIDGE_IP})"
+        echo -e "${WHITE}${i}.${NC} $(jq -r '.domain + " → " + .ip' "$file") ${GRAY}(bridge IP: ${BRIDGE_IP})${NC}"
         directories+=("$(dirname "$file")")
         i=$((i + 1))
     done
@@ -1978,7 +1985,7 @@ main() {
                 read_input confirm "Are you sure? (y/n): " "$YELLOW"
                 if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
                     echo
-                    echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+                    echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
                     echo
                     exit 0
                 fi
@@ -1992,7 +1999,7 @@ main() {
                 ;;
             *)
                 echo
-                echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-4."
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
                 echo
                 exit 1
                 ;;
@@ -2018,7 +2025,7 @@ main() {
                 ;;
             *)
                 echo
-                echo -e "${RED}${CROSS}${NC} Invalid option. Please enter 1-2."
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
                 echo
                 exit 1
                 ;;

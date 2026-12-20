@@ -54,6 +54,7 @@ validate_ip() {
 
 error() {
     echo -e "${RED}${CROSS}${NC} $1"
+    echo
     exit 1
 }
 
@@ -449,12 +450,13 @@ show_main_menu() {
 
 input_sub_domain() {
     echo -ne "${CYAN}Sub domain (e.g., example.com): ${NC}"
-    read -r SUB_DOMAIN || error "Input ended while reading the subscription domain"
+    read -r SUB_DOMAIN || { echo; error "Input ended while reading the subscription domain"; }
     while [[ -z "$SUB_DOMAIN" ]] || ! validate_domain "$SUB_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain (e.g., example.com)."
         echo
         echo -ne "${CYAN}Sub domain: ${NC}"
-        read -r SUB_DOMAIN || error "Input ended while reading the subscription domain"
+        read -r SUB_DOMAIN || { echo; error "Input ended while reading the subscription domain"; }
     done
 }
 
@@ -463,14 +465,16 @@ input_panel_ip() {
     addresses=$(ip -o -4 address show) || error "Failed to check the proxy server's IPv4 addresses"
 
     echo -ne "${CYAN}Panel IP address: ${NC}"
-    read -r PANEL_IP || error "Input ended while reading the panel IP address"
+    read -r PANEL_IP || { echo; error "Input ended while reading the panel IP address"; }
     while true; do
         if ! validate_ip "$PANEL_IP"; then
+            echo
             echo -e "${RED}${CROSS}${NC} Invalid IP! Please enter a valid IPv4 address (e.g., 1.2.3.4)."
         else
             route=$(ip -4 route get "$PANEL_IP" 2>/dev/null) || route=
             if [[ "$PANEL_IP" = 0.0.0.0 || "$PANEL_IP" = 127.* || "$route" = 'local '* ]] ||
                 awk -v ip="$PANEL_IP" '{ split($4, address, "/"); if (address[1] == ip) found = 1 } END { exit !found }' <<< "$addresses"; then
+                echo
                 echo -e "${RED}${CROSS}${NC} Enter the panel server's IPv4 address. This address points back to the proxy server."
             else
                 return 0
@@ -478,7 +482,7 @@ input_panel_ip() {
         fi
         echo
         echo -ne "${CYAN}Panel IP address: ${NC}"
-        read -r PANEL_IP || error "Input ended while reading the panel IP address"
+        read -r PANEL_IP || { echo; error "Input ended while reading the panel IP address"; }
     done
 }
 
@@ -619,9 +623,13 @@ install_sub() {
 
 remove_sub() {
     local confirm unit_state
-    echo -ne "${YELLOW}Remove this proxy, purge HAProxy and delete $DIR_SUB? [y/N]: ${NC}"
-    if ! read -r confirm || [[ "$confirm" != y && "$confirm" != Y ]]; then
+    echo
+    echo -ne "${YELLOW}Remove this proxy, purge HAProxy and delete? (y/n): ${NC}"
+    read -r confirm || confirm=""
+    echo
+    if [[ "$confirm" != y && "$confirm" != Y ]]; then
         echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
+        echo
         return 0
     fi
 
@@ -636,7 +644,6 @@ remove_sub() {
     fi
     save_proxy_state removing
 
-    echo
     echo -e "${GREEN}Removing proxy${NC}"
     echo -e "${GREEN}==============${NC}"
     echo
@@ -701,7 +708,7 @@ main() {
     log_entry
 
     show_main_menu
-    read -r SETUP_TYPE || error "Input ended while reading your choice"
+    read -r SETUP_TYPE || { echo; error "Input ended while reading your choice"; }
 
     case "$SETUP_TYPE:$PROXY_STATE" in
         1:installed|1:removing|3:installing)
@@ -728,11 +735,13 @@ main() {
         2:*)
             echo
             echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+            echo
             exit 0
             ;;
         *)
             echo
-            echo -e "${RED}${CROSS}${NC} Invalid option. Please enter a choice from the menu."
+            echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+            echo
             exit 1
             ;;
     esac

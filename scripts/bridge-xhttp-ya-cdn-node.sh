@@ -117,12 +117,13 @@ show_main_menu() {
 
 input_bridge_ip() {
     echo -ne "${CYAN}Bridge IP: ${NC}"
-    read -r BRIDGE_IP || error "Failed to read bridge IP"
+    read -r BRIDGE_IP || { echo; error "Failed to read bridge IP"; }
     while ! validate_ip "$BRIDGE_IP"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid IP address! Please enter a valid IP address."
         echo
         echo -ne "${CYAN}Bridge IP: ${NC}"
-        read -r BRIDGE_IP || error "Failed to read bridge IP"
+        read -r BRIDGE_IP || { echo; error "Failed to read bridge IP"; }
     done
 }
 
@@ -382,13 +383,14 @@ restore_node() {
 
     echo -e "${YELLOW}${WARNING}${NC} Restoring the previous Nginx configuration and direct HTTPS access"
     if [ "$interrupted_write" = true ]; then
-        echo -e "${YELLOW}${WARNING}${NC} The current Nginx file will be saved separately before restoring the backup"
+        echo -e "  The current Nginx file will be saved separately before restoring the backup"
     fi
     echo
     echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
     read -r confirm || confirm=""
+    echo
     if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-        echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
         echo
         return 0
     fi
@@ -403,7 +405,6 @@ restore_node() {
         error "The HTTPS firewall rule has changed"
     fi
 
-    echo
     echo -e "${GREEN}Restoring node${NC}"
     echo -e "${GREEN}==============${NC}"
     echo
@@ -468,7 +469,7 @@ main() {
                 operation=restore
             fi
             show_main_menu "$operation"
-            read -r choice || error "Failed to read input"
+            read -r choice || { echo; error "Failed to read input"; }
             case "$choice" in
                 1)
                     if [ "$operation" = restore ]; then
@@ -483,7 +484,10 @@ main() {
                     echo
                     exit 0
                     ;;
-                *) error "Invalid option. Please enter 1-2." ;;
+                *)
+                    echo
+                    error "Invalid option. Please select an option from the menu."
+                    ;;
             esac
             ;;
         *) error "Invalid operation" ;;

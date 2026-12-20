@@ -51,11 +51,12 @@ prepare_environment() {
         mkdir -p "$SCRIPT_DIR" > /dev/null 2>&1
         if [ $? -ne 0 ]; then
             echo -e "${RED}${CROSS}${NC} Failed to create directory $SCRIPT_DIR"
+            echo
             exit 1
         fi
         echo -e "${GRAY}  ${ARROW}${NC} Creating directory"
     else
-        echo -e "${YELLOW}${WARNING}${NC} Directory $SCRIPT_DIR already exists"
+        echo -e "${YELLOW}  ${WARNING}${NC} Directory $SCRIPT_DIR already exists"
     fi
 
     echo -e "${GREEN}${CHECK}${NC} Environment preparation complete"
@@ -74,11 +75,13 @@ download_backup_script() {
 
     if ! curl -fsSL -o "$SCRIPT_PATH" "$SCRIPT_URL"; then
         echo -e "${RED}${CROSS}${NC} Failed to download backup.sh"
+        echo
         exit 1
     fi
 
     if ! chmod 700 "$SCRIPT_PATH" > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to set permissions on $SCRIPT_PATH"
+        echo
         exit 1
     fi
 
@@ -88,6 +91,7 @@ download_backup_script() {
 configure_backup_script() {
     if ! /bin/bash "$SCRIPT_PATH"; then
         echo -e "${RED}${CROSS}${NC} backup.sh failed to execute"
+        echo
         exit 1
     fi
 }
@@ -106,11 +110,12 @@ verify_installation() {
         :
     else
         echo -e "${RED}${CROSS}${NC} Cron job was not added to /etc/crontab"
+        echo
         exit 1
     fi
 
     if ! { systemctl restart cron || service cron restart; } > /dev/null 2>&1; then
-        echo -e "${YELLOW}${WARNING}${NC} Failed to restart cron service, changes may not apply until next reboot"
+        echo -e "${YELLOW}  ${WARNING}${NC} Failed to restart cron service, changes may not apply until next reboot"
     fi
 
     echo -e "${GREEN}${CHECK}${NC} Installation verification complete"
@@ -137,20 +142,21 @@ perform_installation() {
 
     if [[ $EUID -ne 0 ]]; then
         echo -e "${RED}${CROSS}${NC} This script must be run as root"
+        echo
         exit 1
     fi
 
     if is_installed; then
         echo -e "${YELLOW}${WARNING}${NC} Backup appears to be already installed."
         echo
-        echo -ne "${YELLOW}Do you want to reinstall? (y/N): ${NC}"
+        echo -ne "${YELLOW}Do you want to reinstall? (y/n): ${NC}"
         read -r REINSTALL
-
+        echo
         if [[ ! "$REINSTALL" =~ ^[Yy]$ ]]; then
-            echo -e "${CYAN}Installation cancelled.${NC}"
+            echo -e "${YELLOW}${WARNING}${NC} Installation cancelled"
+            echo
             exit 0
         fi
-        echo
     fi
 
     set -e
@@ -176,6 +182,7 @@ perform_uninstall() {
 
     if [[ $EUID -ne 0 ]]; then
         echo -e "${RED}${CROSS}${NC} This script must be run as root"
+        echo
         exit 1
     fi
 
@@ -185,15 +192,14 @@ perform_uninstall() {
         exit 0
     fi
 
-    echo -ne "${YELLOW}Are you sure you want to continue? (y/N): ${NC}"
+    echo -ne "${YELLOW}Are you sure you want to continue? (y/n): ${NC}"
     read -r CONFIRM
-
+    echo
     if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
-        echo -e "${CYAN}Uninstallation cancelled.${NC}"
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
+        echo
         exit 0
     fi
-
-    echo
     echo -e "${GREEN}Removing Cron Job${NC}"
     echo -e "${GREEN}=================${NC}"
     echo
@@ -204,7 +210,7 @@ perform_uninstall() {
 
     echo -e "${GRAY}  ${ARROW}${NC} Restarting cron service"
     if ! { systemctl restart cron || service cron restart; } > /dev/null 2>&1; then
-        echo -e "${YELLOW}${WARNING}${NC} Failed to restart cron service, changes may not apply until next reboot"
+        echo -e "${YELLOW}  ${WARNING}${NC} Failed to restart cron service, changes may not apply until next reboot"
     fi
     echo -e "${GREEN}${CHECK}${NC} Cron job removed"
 
@@ -237,25 +243,25 @@ perform_uninstall() {
 show_main_menu() {
     echo
     echo -e "${PURPLE}==========================${NC}"
-    echo -e "${NC}REMNAWAVE TG BACKUP SETUP${NC}"
+    echo -e "${WHITE}REMNAWAVE TG BACKUP SETUP${NC}"
     echo -e "${PURPLE}==========================${NC}"
     echo
-    echo -e "${CYAN}Please select an action:${NC}"
+    echo -e "${CYAN}Please select an option:${NC}"
     echo
 
     if is_installed; then
-        echo -e "${GREEN}1.${NC} Uninstall"
-        echo -e "${RED}2.${NC} Exit"
+        echo -e "${RED}1.${NC} Uninstall"
+        echo -e "${YELLOW}2.${NC} Exit"
     else
         echo -e "${GREEN}1.${NC} Install"
-        echo -e "${RED}2.${NC} Exit"
+        echo -e "${YELLOW}2.${NC} Exit"
     fi
     echo
 }
 
 handle_user_choice() {
     while true; do
-        echo -ne "${CYAN}Enter your choice (1-2): ${NC}"
+        echo -ne "${CYAN}Enter your choice: ${NC}"
         read CHOICE
         case $CHOICE in
             1)
@@ -267,11 +273,15 @@ handle_user_choice() {
                 break
                 ;;
             2)
-                echo -e "${CYAN}Goodbye!${NC}"
+                echo
+                echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+                echo
                 exit 0
                 ;;
             *)
-                echo -e "${RED}${CROSS}${NC} Invalid choice. Please enter 1 or 2."
+                echo
+                echo -e "${RED}${CROSS}${NC} Invalid option. Please select an option from the menu."
+                echo
                 ;;
         esac
     done

@@ -57,6 +57,7 @@ validate_uuid() {
 
 error() {
     echo -e "${RED}${CROSS}${NC} $1"
+    echo
     exit 1
 }
 
@@ -161,7 +162,7 @@ add_cron_rule() {
 pause_step() {
     echo
     echo -ne "${YELLOW}Press Enter once the step above is done...${NC}"
-    read -r _ || error "Input ended before the manual step was confirmed"
+    read -r _ || { echo; error "Input ended before the manual step was confirmed"; }
 }
 
 #=================
@@ -187,81 +188,88 @@ read_confirmation() {
 
 input_cloudflare_api_key() {
     echo -ne "${CYAN}Cloudflare Global API Key: ${NC}"
-    read -r CLOUDFLARE_API_KEY || error "Input ended"
+    read -r CLOUDFLARE_API_KEY || { echo; error "Input ended"; }
     while [[ -z "$CLOUDFLARE_API_KEY" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Cloudflare Global API Key cannot be empty!"
         echo
         echo -ne "${CYAN}Cloudflare Global API Key: ${NC}"
-        read -r CLOUDFLARE_API_KEY || error "Input ended"
+        read -r CLOUDFLARE_API_KEY || { echo; error "Input ended"; }
     done
 }
 
 input_cloudflare_email() {
     echo -ne "${CYAN}Cloudflare Email: ${NC}"
-    read -r CLOUDFLARE_EMAIL || error "Input ended"
+    read -r CLOUDFLARE_EMAIL || { echo; error "Input ended"; }
     while [[ -z "$CLOUDFLARE_EMAIL" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} Cloudflare Email cannot be empty!"
         echo
         echo -ne "${CYAN}Cloudflare Email: ${NC}"
-        read -r CLOUDFLARE_EMAIL || error "Input ended"
+        read -r CLOUDFLARE_EMAIL || { echo; error "Input ended"; }
     done
 }
 
 input_node_selfsteal_domain() {
     echo -ne "${CYAN}Node self-steal domain (e.g., example.com): ${NC}"
-    read -r SELFSTEAL_DOMAIN || error "Input ended"
+    read -r SELFSTEAL_DOMAIN || { echo; error "Input ended"; }
     while ! validate_domain "$SELFSTEAL_DOMAIN" || ! validate_domain "cdn.$SELFSTEAL_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         echo -ne "${CYAN}Node self-steal domain (e.g., example.com): ${NC}"
-        read -r SELFSTEAL_DOMAIN || error "Input ended"
+        read -r SELFSTEAL_DOMAIN || { echo; error "Input ended"; }
     done
     CDN_DOMAIN="cdn.$SELFSTEAL_DOMAIN"
 }
 
 input_cdn_ip() {
     echo -ne "${CYAN}CDN connection IPv4 address (e.g., 188.72.112.1): ${NC}"
-    read -r CDN_IP || error "Input ended"
+    read -r CDN_IP || { echo; error "Input ended"; }
     while [ -z "$CDN_IP" ] || ! validate_ip "$CDN_IP"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid IP! Please enter a valid IPv4 address."
         echo
         echo -ne "${CYAN}CDN connection IPv4 address: ${NC}"
-        read -r CDN_IP || error "Input ended"
+        read -r CDN_IP || { echo; error "Input ended"; }
     done
 }
 
 input_panel_ip() {
     echo -ne "${CYAN}Panel IP address: ${NC}"
-    read -r PANEL_IP || error "Input ended"
+    read -r PANEL_IP || { echo; error "Input ended"; }
     while [[ -z "$PANEL_IP" ]] || ! validate_ip "$PANEL_IP"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid IP! Please enter a valid IPv4 address (e.g., 1.2.3.4)."
         echo
         echo -ne "${CYAN}Panel IP address: ${NC}"
-        read -r PANEL_IP || error "Input ended"
+        read -r PANEL_IP || { echo; error "Input ended"; }
     done
 }
 
 input_node_panel_domain() {
     echo -ne "${CYAN}Panel domain (e.g., example.com): ${NC}"
-    read -r PANEL_NODE_DOMAIN || error "Input ended"
+    read -r PANEL_NODE_DOMAIN || { echo; error "Input ended"; }
     while [[ -z "$PANEL_NODE_DOMAIN" ]] || ! validate_domain "$PANEL_NODE_DOMAIN"; do
+        echo
         echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
         echo
         echo -ne "${CYAN}Panel domain: ${NC}"
-        read -r PANEL_NODE_DOMAIN || error "Input ended"
+        read -r PANEL_NODE_DOMAIN || { echo; error "Input ended"; }
     done
     PANEL_NODE_URL="https://${PANEL_NODE_DOMAIN}"
 }
 
 input_node_api_token() {
     echo -ne "${CYAN}API token (e.g., eyJhbGciOi...): ${NC}"
-    read -r PANEL_NODE_TOKEN || error "Input ended"
+    read -r PANEL_NODE_TOKEN || { echo; error "Input ended"; }
     PANEL_NODE_TOKEN=$(printf '%s' "$PANEL_NODE_TOKEN" | tr -d '[:space:]')
     while [[ -z "$PANEL_NODE_TOKEN" ]]; do
+        echo
         echo -e "${RED}${CROSS}${NC} API token cannot be empty!"
         echo
         echo -ne "${CYAN}API token (e.g., eyJhbGciOi...): ${NC}"
-        read -r PANEL_NODE_TOKEN || error "Input ended"
+        read -r PANEL_NODE_TOKEN || { echo; error "Input ended"; }
         PANEL_NODE_TOKEN=$(printf '%s' "$PANEL_NODE_TOKEN" | tr -d '[:space:]')
     done
 }
@@ -348,16 +356,21 @@ ensure_panel_api_dependencies() {
     fi
 
     echo
+    echo -e "${GREEN}Preparing panel API${NC}"
+    echo -e "${GREEN}===================${NC}"
+    echo
     echo -e "${CYAN}${INFO}${NC} Preparing panel API dependencies..."
     echo -e "${GRAY}  ${ARROW}${NC} Updating package lists"
     if ! apt-get update -y > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to update package list"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Installing curl, jq and CA certificates"
     if ! apt-get install -y curl jq ca-certificates > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to install panel API dependencies"
+        echo
         return 1
     fi
 
@@ -370,12 +383,14 @@ install_system_packages() {
 
     if ! apt-get update -y > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to update package list"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Installing essential packages"
     if ! apt-get install -y ca-certificates curl jq ufw wget gnupg unzip nano dialog git certbot python3-certbot-dns-cloudflare unattended-upgrades locales dnsutils coreutils grep gawk > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to install required packages"
+        echo
         return 1
     fi
 
@@ -383,6 +398,7 @@ install_system_packages() {
     if ! dpkg -l cron 2>/dev/null | grep -q '^ii'; then
         if ! apt-get install -y cron > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Failed to install cron"
+            echo
             return 1
         fi
     fi
@@ -390,12 +406,14 @@ install_system_packages() {
     if ! systemctl is-active --quiet cron; then
         if ! systemctl start cron > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Not able to start cron. Please start it manually."
+            echo
             return 1
         fi
     fi
     if ! systemctl is-enabled --quiet cron; then
         if ! systemctl enable cron > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Not able to start cron. Please start it manually."
+            echo
             return 1
         fi
     fi
@@ -412,13 +430,15 @@ install_system_packages() {
         fi
     fi
     if ! locale-gen > /dev/null 2>&1 || ! update-locale LANG=en_US.UTF-8 > /dev/null 2>&1; then
-        echo -e "${RED}${CROSS}${NC} Error: Failed to configure locales"
+        echo -e "${RED}${CROSS}${NC} Failed to configure locales"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Checking Docker DNS connectivity"
     if ! curl -s --max-time 5 https://download.docker.com >/dev/null 2>&1; then
-        echo -e "${RED}${CROSS}${NC} Error: Unable to reach download.docker.com. Check your DNS settings."
+        echo -e "${RED}${CROSS}${NC} Unable to reach download.docker.com. Check your DNS settings."
+        echo
         return 1
     fi
 
@@ -427,6 +447,7 @@ install_system_packages() {
     if ! curl -fsSL --connect-timeout 10 --max-time 30 \
         https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc; then
         echo -e "${RED}${CROSS}${NC} Failed to download Docker GPG key"
+        echo
         return 1
     fi
     chmod a+r /etc/apt/keyrings/docker.asc
@@ -435,18 +456,21 @@ install_system_packages() {
     echo -e "${GRAY}  ${ARROW}${NC} Updating package list after adding Docker repository"
     if ! apt-get update > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to update package list after adding Docker repository"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Installing Docker packages"
     if ! apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to install Docker"
+        echo
         return 1
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Verifying Docker installation"
     if ! command -v docker >/dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Docker is not installed"
+        echo
         return 1
     fi
 
@@ -454,6 +478,7 @@ install_system_packages() {
     if ! systemctl is-active --quiet docker; then
         if ! systemctl start docker > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Failed to start Docker"
+            echo
             return 1
         fi
     fi
@@ -462,12 +487,14 @@ install_system_packages() {
     if ! systemctl is-enabled --quiet docker; then
         if ! systemctl enable docker > /dev/null 2>&1; then
             echo -e "${RED}${CROSS}${NC} Failed to enable Docker auto-start"
+            echo
             return 1
         fi
     fi
 
     if ! docker info >/dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Docker is not working properly"
+        echo
         return 1
     fi
 
@@ -476,6 +503,7 @@ install_system_packages() {
     echo unattended-upgrades unattended-upgrades/enable_auto_updates boolean true | debconf-set-selections
     if ! dpkg-reconfigure -f noninteractive unattended-upgrades > /dev/null 2>&1 || ! systemctl restart unattended-upgrades > /dev/null 2>&1; then
         echo -e "${RED}${CROSS}${NC} Failed to configure unattended-upgrades"
+        echo
         return 1
     fi
 
@@ -515,7 +543,7 @@ remove_node_ufw_rule() {
         if [ "$line" = "$rule comment '$label'" ]; then
             owned=true
         elif [[ "$line" == "$rule" || "$line" == "$rule comment "* ]]; then
-            echo -e "${YELLOW}${WARNING}${NC} UFW rule ownership changed, keeping $rule"
+            echo -e "${YELLOW}  ${WARNING}${NC} UFW rule ownership changed, keeping $rule"
             return 0
         fi
     done <<< "$rules"
@@ -593,10 +621,10 @@ check_domain() {
 
     if [ -z "$domain_ip" ] || [ -z "$server_ip" ]; then
         if [ "$show_warning" = true ]; then
-            echo -e "${YELLOW}${WARNING}${NC} ${RED}Failed to determine the domain or server IP address.${NC}"
-            printf "${YELLOW}Ensure that the domain %s is correctly configured and points to this server (%s).${NC}\n" "$domain" "$server_ip"
+            echo -e "${YELLOW}${WARNING}${NC} Failed to determine the domain or server IP address."
+            printf "  Ensure that the domain %s is correctly configured and points to this server (%s).\n" "$domain" "$server_ip"
             echo
-            echo -ne "${CYAN}Enter 'y' to continue or 'n' to exit (y/n): ${NC}"
+            echo -ne "${YELLOW}Continue? (y/n): ${NC}"
             read confirm
             confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
             echo
@@ -614,10 +642,10 @@ check_domain() {
     fi
 
     if [ "$show_warning" = true ]; then
-        echo -e "${YELLOW}${WARNING}${NC} ${RED}The domain $domain points to IP address $domain_ip, which differs from this server's IP ($server_ip).${NC}"
-        echo -e "${YELLOW}For proper operation, the domain must point to the current server (DNS only, not proxied).${NC}"
+        echo -e "${YELLOW}${WARNING}${NC} The domain $domain points to IP address $domain_ip, which differs from this server's IP ($server_ip)."
+        echo -e "  For proper operation, the domain must point to the current server (DNS only, not proxied)."
         echo
-        echo -ne "${CYAN}Enter 'y' to continue or 'n' to exit (y/n): ${NC}"
+        echo -ne "${YELLOW}Continue? (y/n): ${NC}"
         read confirm
         confirm=$(printf '%s' "$confirm" | tr -cd 'a-zA-Z')
         echo
@@ -645,14 +673,16 @@ check_api() {
             return 0
         fi
 
-        echo -e "${RED}Invalid Cloudflare Global API Key or email. Attempt $attempt of $attempts.${NC}"
+        echo -e "${RED}${CROSS}${NC} Invalid Cloudflare Global API Key or email. Attempt $attempt of $attempts."
+        echo
         if [ $attempt -lt $attempts ]; then
             input_cloudflare_api_key
             input_cloudflare_email
         fi
         attempt=$((attempt + 1))
     done
-    echo -e "${RED}Invalid Cloudflare Global API Key or email after $attempts attempts.${NC}"
+    echo -e "${RED}${CROSS}${NC} Invalid Cloudflare Global API Key or email after $attempts attempts."
+    echo
     exit 1
 }
 
@@ -682,6 +712,7 @@ setup_certificate() {
             --key-type ecdsa --elliptic-curve secp384r1 > /tmp/.certbot.log 2>&1; then
             cat /tmp/.certbot.log
             echo -e "${RED}${CROSS}${NC} Failed to obtain certificate for $SELFSTEAL_DOMAIN"
+            echo
             exit 1
         fi
     fi
@@ -727,11 +758,13 @@ make_panel_api_request() {
     if [[ "$status" == 2?? ]]; then
         if [ "$method" = DELETE ]; then
             if [ "$status" != 204 ] && ! jq -e '.response.isDeleted == true' <<< "$response" > /dev/null 2>&1; then
-                echo "Panel API did not confirm deletion of $path" >&2
+                echo -e "${RED}${CROSS}${NC} Panel API did not confirm deletion of $path" >&2
+                echo >&2
                 return 1
             fi
         elif [ -z "$response" ]; then
-            echo "Panel API returned no data for $method $path" >&2
+            echo -e "${RED}${CROSS}${NC} Panel API returned no data for $method $path" >&2
+            echo >&2
             return 1
         fi
         printf '%s' "$response"
@@ -739,7 +772,8 @@ make_panel_api_request() {
         jq -e --arg code "$missing_code" '.errorCode == $code' <<< "$response" > /dev/null 2>&1; then
         return 0
     else
-        echo "Panel API $method $path failed (HTTP $status)" >&2
+        echo -e "${RED}${CROSS}${NC} Panel API $method $path failed (HTTP $status)" >&2
+        echo >&2
         return 1
     fi
 }
@@ -753,6 +787,7 @@ check_panel_api() {
         -H "X-Remnawave-Client-Type: browser") || true
     if [ "$code" != "200" ]; then
         echo -e "${RED}${CROSS}${NC} Panel API not reachable or unauthorized (HTTP ${code:-000}) — check domain and token"
+        echo
         exit 1
     fi
     echo -e "${GREEN}${CHECK}${NC} Panel API reachable"
@@ -1383,7 +1418,7 @@ create_cdn_host_in_panel() {
 
     if [ "$cdn_up" != true ]; then
         echo -e "${YELLOW}${WARNING}${NC} CDN did not respond at https://$CDN_DOMAIN ($CDN_IP)"
-        echo -e "${YELLOW}Verify the Yandex certificate, CDN resource and CNAME, then select Continue CDN Setup.${NC}"
+        echo -e "  Verify the Yandex certificate, CDN resource and CNAME, then select Continue CDN Setup."
         exit 1
     fi
 
@@ -1607,6 +1642,7 @@ start_cdn_services() {
     if ! docker_compose_up; then
         echo -e "${RED}${CROSS}${NC} Failed to start Docker containers:"
         cat /tmp/.compose.log
+        echo
         exit 1
     fi
     echo -e "${GREEN}${CHECK}${NC} Docker containers started successfully"
@@ -1653,7 +1689,7 @@ start_cdn_services() {
             echo -e "${GRAY}  ${ARROW}${NC} Origin unavailable on attempt $attempt"
             if [ $attempt -eq $max_attempts ]; then
                 echo -e "${RED}${CROSS}${NC} Origin connection failed"
-                echo -e "${YELLOW}${WARNING}${NC} Check the remnawave-nginx and owncloud containers and the origin certificate"
+                echo -e "  Check the remnawave-nginx and owncloud containers and the origin certificate"
                 echo
                 exit 1
             fi
@@ -1682,7 +1718,7 @@ docker_compose_up() {
         if [ $attempt -eq $max_attempts ]; then
             return 1
         fi
-        echo -e "${YELLOW}${WARNING}${NC} Attempt $attempt failed, retrying in 10s..."
+        echo -e "${YELLOW}  ${WARNING}${NC} Attempt $attempt failed, retrying in 10s..."
         sleep 10
         ((attempt++))
     done
@@ -1693,7 +1729,9 @@ docker_compose_up() {
 #==============
 
 continue_by_instruction() {
-    echo -e "${YELLOW}${WARNING}${NC} Set up Yandex Cloud CDN for ${WHITE}$CDN_DOMAIN${NC}"
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
+    echo
+    echo -e "${CYAN}Set up Yandex Cloud CDN for ${WHITE}$CDN_DOMAIN${NC}"
     pause_step
 }
 
@@ -1953,7 +1991,7 @@ delete_node() {
     read_confirmation confirm "Are you sure? (y/n): "
     if [[ "$confirm" != y && "$confirm" != Y ]]; then
         echo
-        echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
         echo
         exit 0
     fi
@@ -1975,13 +2013,13 @@ delete_node() {
         else
             echo
             echo -e "${YELLOW}${WARNING}${NC} Cannot verify active inbounds. Local cleanup will stop all services on this node."
-            echo -e "${YELLOW}${WARNING}${NC} Panel objects cannot be removed now. Remove them in the panel manually:"
+            echo -e "  Panel objects cannot be removed now. Remove them in the panel manually:"
             print_panel_objects
             echo
             read_confirmation confirm "Clean up this server only? (y/n): "
             if [[ "$confirm" != y && "$confirm" != Y ]]; then
                 echo
-                echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+                echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
                 echo
                 exit 0
             fi
@@ -2075,7 +2113,7 @@ install_node() {
     local domain_status=0
     check_domain "$SELFSTEAL_DOMAIN" true || domain_status=$?
     if [ "$domain_status" -eq 2 ]; then
-        echo -e "${YELLOW}${WARNING}${NC} Cancelled"
+        echo -e "${YELLOW}${WARNING}${NC} Installation cancelled"
         echo
         exit 1
     elif [ "$domain_status" -ne 0 ]; then
@@ -2159,7 +2197,7 @@ main() {
     load_saved_node_credentials
     show_main_menu
     local install_type
-    read -r install_type || error "Input ended"
+    read -r install_type || { echo; error "Input ended"; }
 
     case "$INSTALL_STAGE:$install_type" in
         new:1)
@@ -2201,7 +2239,7 @@ main() {
             ;;
         *)
             echo
-            error "Invalid choice. Select one of the displayed options."
+            error "Invalid option. Please select an option from the menu."
             ;;
     esac
 }
