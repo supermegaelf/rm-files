@@ -162,7 +162,6 @@ remove_restored_state() {
     local cleanup_dir
     cleanup_dir=$(mktemp -d "$STATE_DIR.restored.XXXXXX") || return 1
 
-    # Clear the active backup path in one rename before deleting any files.
     if ! mv -T -- "$STATE_DIR" "$cleanup_dir/state"; then
         rmdir -- "$cleanup_dir"
         return 1
@@ -195,7 +194,6 @@ save_node_backup() {
 
 write_nginx_config() {
     local config="$1"
-    # Keep the inode used by the existing Docker bind mount.
     touch "$STATE_DIR/nginx-write-pending" && cat "$config" > "$NGINX_CONF"
 }
 

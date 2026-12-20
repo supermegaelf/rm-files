@@ -538,7 +538,6 @@ assign_profile() {
             return 0
         fi
 
-        # Wait for an in-progress start before requesting another one, and send the PATCH only once.
         if [ "$previous_status" = null ] && [ "$SECONDS" -lt "$deadline" ] && jq -e --arg uuid "$node_uuid" '
             .uuid == $uuid and .isConnecting == false
         ' <<< "$node" > /dev/null; then
@@ -557,7 +556,6 @@ wait_for_inbound() {
     local inbound_uuid="$2"
     local attempt node=""
     for ((attempt=1; attempt<=30; attempt++)); do
-        # A stale status message means the last Xray start on the node failed.
         if node=$(api_read "/api/nodes/$node_uuid") && jq -e --arg inbound "$inbound_uuid" '
             .isConnected and (.isConnecting | not) and .lastStatusMessage == null and
             any(.configProfile.activeInbounds[]; .uuid == $inbound)
@@ -599,7 +597,6 @@ update_squad() {
 
         observed=$(read_squad_inbounds "$squad_uuid") || return 1
         if [ "$observed" = "$current" ]; then
-            # Read back the state even if the PATCH response was lost.
             api_write PATCH /api/internal-squads "$body" > /dev/null || true
             observed=$(read_squad_inbounds "$squad_uuid") || return 1
             if [ "$observed" = "$requested" ]; then
@@ -619,7 +616,6 @@ generate_exit_config() {
     local dir="$1"
     local profile
     profile=$(jq -er '.profile' "$dir/node.json") || return 1
-    # Keep the original DNS, outbounds and routing only on the exit.
     api_read "/api/config-profiles/$profile" | jq -ce --slurpfile node "$dir/node.json" '
         select(.uuid == $node[0].profile and .name == "YaCDNConfig") |
         .config | select(all(.routing.rules[]; .inboundTag == null)) |
@@ -636,7 +632,6 @@ generate_bridge_config() {
     local routes="$1"
     local profile
     profile=$(jq -er '.[0].profile' <<< "$routes") || return 1
-    # Preserve the individual VLESS keys and XHTTP settings used by existing subscriptions.
     api_read "/api/config-profiles/$profile" | jq -ce --argjson routes "$routes" \
         --rawfile user "$DIR_BRIDGE/backend-vless" '
         select(.name == "YaCDNConfig" and .uuid == $routes[0].profile) as $source |
@@ -762,7 +757,6 @@ write_bridge_nginx() {
 
     cp -- "$BRIDGE_NGINX_CONF" "$DIR_BRIDGE/nginx.before" &&
         touch "$DIR_BRIDGE/nginx.pending" || return 1
-    # Keep the inode used by the existing Docker bind mount.
     cat -- "$candidate" > "$BRIDGE_NGINX_CONF"
 }
 
@@ -902,7 +896,6 @@ configure_certificate() {
         return 1
     fi
 
-    # The apex DNS challenge is delegated to Yandex Certificate Manager.
     certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$HOME/.secrets/certbot/$NODE_DOMAIN.ini" \
         --dns-cloudflare-propagation-seconds 30 \
         --cert-name "cdn.$NODE_DOMAIN" -d "cdn.$NODE_DOMAIN" \
@@ -1402,7 +1395,6 @@ probe_bridge_xhttp() {
 
     read -r session < /proc/sys/kernel/random/uuid || return 1
     printf -v padding '%0256d' 0
-    # The downstream stream stays open without VLESS traffic. Verify its response headers.
     response=$(curl -4 --noproxy '*' -s --http2 --connect-timeout 2 --max-time 3 \
         --resolve "$domain:443:127.0.0.1" --header "X-Cache: https://$domain${path}?_q=$padding" \
         --dump-header - -o /dev/null "https://$domain$path$session") || status=$?

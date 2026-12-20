@@ -51,7 +51,6 @@ validate_ip() {
 # SYSTEM CHECK FUNCTIONS
 #========================
 
-# Errors go to stderr so they stay visible when a function's output is captured with $(...).
 error() {
     echo -e "${RED}${CROSS}${NC} $1" >&2
     exit 1

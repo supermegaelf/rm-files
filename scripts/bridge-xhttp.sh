@@ -538,7 +538,6 @@ assign_profile() {
             return 0
         fi
 
-        # Wait for an in-progress start before requesting another one, and send the PATCH only once.
         if [ "$previous_status" = null ] && [ "$SECONDS" -lt "$deadline" ] && jq -e --arg uuid "$node_uuid" '
             .uuid == $uuid and .isConnecting == false
         ' <<< "$node" > /dev/null; then
@@ -557,7 +556,6 @@ wait_for_inbound() {
     local inbound_uuid="$2"
     local attempt node=""
     for ((attempt=1; attempt<=30; attempt++)); do
-        # A stale status message means the last Xray start on the node failed.
         if node=$(api_read "/api/nodes/$node_uuid") && jq -e --arg inbound "$inbound_uuid" '
             .isConnected and (.isConnecting | not) and .lastStatusMessage == null and
             any(.configProfile.activeInbounds[]; .uuid == $inbound)
@@ -599,7 +597,6 @@ update_squad() {
 
         observed=$(read_squad_inbounds "$squad_uuid") || return 1
         if [ "$observed" = "$current" ]; then
-            # Read back the state even if the PATCH response was lost.
             api_write PATCH /api/internal-squads "$body" > /dev/null || true
             observed=$(read_squad_inbounds "$squad_uuid") || return 1
             if [ "$observed" = "$requested" ]; then
@@ -750,7 +747,6 @@ write_bridge_nginx() {
 
     cp -- "$BRIDGE_NGINX_CONF" "$DIR_BRIDGE/nginx.before" &&
         touch "$DIR_BRIDGE/nginx.pending" || return 1
-    # Keep the inode used by the existing Docker bind mount.
     cat -- "$candidate" > "$BRIDGE_NGINX_CONF"
 }
 
@@ -1003,7 +999,6 @@ ensure_backend_user() {
     local username="bridge"
     local body squad user_id user
 
-    # Resume squad creation started with the previous name.
     if jq -e '.name == "BridgeBackend"' "$DIR_BRIDGE/backend-squad.request" > /dev/null 2>&1; then
         squad_name="BridgeBackend"
     fi
@@ -1012,7 +1007,6 @@ ensure_backend_user() {
     squad=$(read_state "$DIR_BRIDGE/backend-squad")
     update_squad "$squad" "$inbound_uuid" add || return 1
 
-    # Resume user creation started with the previous username.
     if jq -e '.username == "bridge_backend"' "$DIR_BRIDGE/backend-user.request" > /dev/null 2>&1; then
         username="bridge_backend"
     fi
@@ -1117,7 +1111,6 @@ update_bridge_profile() {
         api_write PATCH /api/config-profiles "$body"
     else
         local name="Bridge"
-        # Resume profile creation started with the previous name.
         if jq -e '.name == "BridgeConfig"' "$DIR_BRIDGE/bridge-profile.request" > /dev/null 2>&1; then
             name="BridgeConfig"
         fi
@@ -1409,7 +1402,6 @@ check_bridge_routes() {
     while IFS= read -r path; do
         [ -n "$path" ] || continue
         for ((attempt=1; attempt<=max_attempts; attempt++)); do
-            # A packet-up POST exercises the session subpath and XHTTP handler without a user UUID.
             read -r session < /proc/sys/kernel/random/uuid || return 1
             response=$(curl -4 --noproxy '*' -sS --http2 --connect-timeout 2 --max-time 3 \
                 --resolve "$BRIDGE_DOMAIN:443:127.0.0.1" \
