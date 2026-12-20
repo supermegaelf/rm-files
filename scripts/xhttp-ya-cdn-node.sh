@@ -1770,12 +1770,10 @@ check_node_for_deletion() {
 delete_node_from_panel() {
     echo -e "${CYAN}${INFO}${NC} Deleting node from panel..."
 
-    # Recheck after host removal in case the panel binding changed.
     check_node_for_deletion
     if [ "$NODE_PRESENT" = true ]; then
         make_panel_api_request DELETE "/api/nodes/$NODE_UUID" "" A011 > /dev/null
 
-        # The panel removes the node in the background; the profile check below needs it gone.
         echo -e "${GRAY}  ${ARROW}${NC} Waiting for the panel to remove the node"
         local attempt
         for ((attempt=1; attempt<=15; attempt++)); do
@@ -1844,7 +1842,6 @@ delete_shared_xhttp_inbound() {
     patch_data=$(jq -ce --arg tag "$XHTTP_INBOUND_TAG" \
         '.response | {uuid, config: (.config | del(.inbounds[] | select(.tag == $tag)))}' <<< "$profile")
     if jq -e '.config.inbounds == []' <<< "$patch_data" > /dev/null; then
-        # Remnawave requires at least one inbound per profile.
         if ! jq -e --arg owner "$CDN_PROFILE_OWNER_TAG" --arg created "$CDN_PROFILE_CREATED" '
             .response | .nodes == [] and (.inbounds | length == 1) and
                 ($created == "true" or (.tags | index($owner) != null))
@@ -1857,7 +1854,6 @@ delete_shared_xhttp_inbound() {
         echo -e "${GRAY}  ${ARROW}${NC} Removing the installer-owned profile with its last inbound"
         make_panel_api_request DELETE "/api/config-profiles/$PROFILE_UUID" "" A111 > /dev/null
     else
-        # The panel cascades removal of this inbound's squad links.
         local response
         response=$(make_panel_api_request PATCH "/api/config-profiles" "$patch_data")
         if ! printf '%s\n' "$profile" "$response" | jq -se --arg uuid "$PROFILE_UUID" --arg inbound "$XHTTP_INBOUND_UUID" '
@@ -1914,7 +1910,6 @@ delete_xhttp_profile_from_panel() {
             return 0
         fi
 
-        # Remnawave removes squad links for the deleted inbound with the profile.
         make_panel_api_request DELETE "/api/config-profiles/$PROFILE_UUID" "" A111 > /dev/null
     fi
     echo -e "${GREEN}${CHECK}${NC} XHTTP node profile absent from panel"

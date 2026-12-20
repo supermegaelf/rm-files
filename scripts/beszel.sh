@@ -236,7 +236,6 @@ input_hub_public_key() {
         echo
         read_input HUB_PUBLIC_KEY "Hub public key: "
     done
-    # Keep only the key type and data in the generated configuration.
     local key_type key_data comment
     read -r key_type key_data comment <<< "$HUB_PUBLIC_KEY"
     HUB_PUBLIC_KEY="$key_type $key_data"
@@ -589,7 +588,6 @@ remove_beszel_from_nginx() {
     echo -e "${CYAN}${INFO}${NC} Removing Beszel configuration from Nginx..."
     echo -e "${GRAY}  ${ARROW}${NC} Finding the Beszel server block"
 
-    # Older installs have an unmarked virtual host with these exact directives.
     if ! awk '
         /^# BEGIN BESZEL$/ {
             if (marked || removed) exit 1

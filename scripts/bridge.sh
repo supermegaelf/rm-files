@@ -547,9 +547,9 @@ input_node_ip() {
     done
 }
 
-#=====================
+#=============
 # CREDENTIALS
-#=====================
+#=============
 
 save_credentials() {
     local candidate
@@ -585,9 +585,9 @@ load_credentials() {
     fi
 }
 
-#=================
+#===============
 # API FUNCTIONS
-#=================
+#===============
 
 make_api_request() {
     local method="$1"
@@ -761,9 +761,9 @@ verify_restored_hosts() {
     echo
 }
 
-#==================
+#===================
 # HAPROXY FUNCTIONS
-#==================
+#===================
 
 generate_haproxy_config() {
     local nodes_file="$1"

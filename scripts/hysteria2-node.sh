@@ -626,7 +626,6 @@ configure_firewall() {
 # PANEL CONFIGURATION FUNCTIONS
 #===============================
 
-# Shared profile and squad updates must be run sequentially across nodes.
 shared_ownership_tag() {
     local tag="HY2:${HY2_UUID//-/}"
     echo "${tag^^}"
