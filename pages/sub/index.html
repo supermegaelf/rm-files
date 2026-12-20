@@ -12,36 +12,112 @@
     <script>
         let panelData;
         try {
-            panelData = '<%- panelData %>';
-            panelData = JSON.parse(atob(panelData));
+            const bytes = Uint8Array.from(atob('<%- panelData %>'), char => char.charCodeAt(0));
+            panelData = JSON.parse(new TextDecoder().decode(bytes));
         } catch (error) {
             console.error('Error parsing panel data:', error);
             panelData = null;
         }
 
-        function getSubscriptionUrl() {
-            if (panelData && panelData.subscriptionUrl) {
-                return panelData.subscriptionUrl;
+        function getCanonicalSubscriptionUrl() {
+            for (const value of [panelData?.response?.subscriptionUrl, panelData?.subscriptionUrl]) {
+                if (typeof value !== 'string') continue;
+                try {
+                    const url = new URL(value);
+                    if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password) {
+                        return value.trim();
+                    }
+                } catch (error) {
+                    continue;
+                }
             }
-            
-            const url = new URL(window.location.href);
-            return url.origin + url.pathname;
+            return null;
+        }
+
+        const canonicalUrl = getCanonicalSubscriptionUrl();
+        const SUBSCRIPTION_TYPES = ['stash', 'singbox', 'mihomo', 'json', 'v2ray-json', 'clash'];
+
+        function getOpenedSubscriptionUrl() {
+            const currentUrl = new URL(window.location.href);
+            const openedUrl = currentUrl.origin + currentUrl.pathname;
+            if (!canonicalUrl) {
+                const parts = currentUrl.pathname.slice(1).replace(/\/$/, '').split('/');
+                const isPrefixedRoute = parts.length === 3 && parts[0] && parts[1];
+                const isUnprefixedRoute = parts.length === 2 && /^[A-Za-z0-9_-]{16,}(?:\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)?$/.test(parts[0]);
+                if ((currentUrl.protocol === 'https:' || currentUrl.protocol === 'http:') &&
+                    (isPrefixedRoute || isUnprefixedRoute) && SUBSCRIPTION_TYPES.includes(parts[parts.length - 1])) {
+                    return currentUrl.origin + '/' + parts.slice(0, -1).join('/');
+                }
+                return openedUrl;
+            }
+            if (currentUrl.protocol !== 'https:' && currentUrl.protocol !== 'http:') return null;
+
+            const canonicalPath = new URL(canonicalUrl).pathname;
+            if (currentUrl.pathname === canonicalPath) return openedUrl;
+
+            const path = canonicalPath.replace(/\/$/, '');
+            const prefix = path.slice(0, path.lastIndexOf('/') + 1);
+            if (!prefix || !currentUrl.pathname.startsWith(prefix)) return null;
+
+            const parts = currentUrl.pathname.slice(prefix.length).replace(/\/$/, '').split('/');
+            if (!parts[0]) return null;
+            if (parts.length === 1) return openedUrl;
+            if (parts.length === 2 && SUBSCRIPTION_TYPES.includes(parts[1])) {
+                return currentUrl.origin + prefix + parts[0];
+            }
+            return null;
+        }
+
+        const openedUrl = getOpenedSubscriptionUrl();
+
+        function getSubscriptionUrl() {
+            if (!canonicalUrl) return openedUrl;
+            if (!openedUrl) return canonicalUrl;
+
+            const url = new URL(canonicalUrl);
+            const opened = new URL(openedUrl);
+            if (opened.origin === url.origin) return canonicalUrl;
+            if (opened.pathname.replace(/\/$/, '') === url.pathname.replace(/\/$/, '')) {
+                return opened.origin + url.pathname + url.search + url.hash;
+            }
+            return openedUrl;
         }
 
         const cleanUrl = getSubscriptionUrl();
-        const happUrl = "happ://add/" + cleanUrl + "#Title";
+        const happUrl = "happ://add/" + cleanUrl + (cleanUrl.includes('#') ? '' : '#Title');
 
         function handleUrlParameters() {
             const urlParams = new URLSearchParams(window.location.search);
             const happUrlParam = urlParams.get("happ_url");
-            if (happUrlParam) {
-                window.location.href = happUrlParam;
+            if (!happUrlParam) return;
+            try {
+                const url = new URL(happUrlParam);
+                if (url.protocol !== 'happ:' || url.username || url.password || url.port) return;
+
+                if (['crypt3', 'crypt4', 'crypt5'].includes(url.hostname) && url.pathname.length > 1) {
+                    window.location.href = url.href;
+                    return;
+                }
+
+                if (url.hostname !== 'add' || !/^\/https?:\/\//i.test(url.pathname)) return;
+                const target = new URL(url.pathname.slice(1) + url.search);
+                if (target.username || target.password) return;
+                const targetPath = target.pathname.replace(/\/$/, '');
+                const matchesSubscription = [cleanUrl, canonicalUrl, openedUrl].some(value => {
+                    if (!value) return false;
+                    const subscription = new URL(value);
+                    if (target.origin !== subscription.origin || target.search !== subscription.search) return false;
+
+                    const basePath = subscription.pathname.replace(/\/$/, '');
+                    if (targetPath === basePath) return true;
+                    return targetPath.startsWith(basePath + '/') &&
+                        SUBSCRIPTION_TYPES.includes(targetPath.slice(basePath.length + 1));
+                });
+                if (matchesSubscription) window.location.href = url.href;
+            } catch (error) {
+                console.warn('Invalid Happ link');
             }
         }
-
-        document.addEventListener('DOMContentLoaded', function () {
-            handleUrlParameters();
-        });
 
         const COLOR_SCHEME = '(prefers-color-scheme: dark)';
         const DEFAULT_THEME = 'system';
@@ -66,16 +142,6 @@
             if (getUserTheme() === 'system') setTheme('system');
         });
 
-        document.addEventListener('DOMContentLoaded', () => {
-            try {
-                if (window.Telegram?.WebApp) {
-                    Telegram.WebApp.ready();
-                    Telegram.WebApp.expand();
-                }
-            } catch (e) {
-                console.warn('Telegram init error:', e);
-            }
-        })
     </script>
     <link href="https://raw.githubusercontent.com/dermv/marzbanify-template/refs/heads/main/img/apple-touch-icon.png"
         rel="apple-touch-icon" sizes="180x180">
@@ -92,6 +158,7 @@
 
         /* ========== THEMES ========== */
         [data-bs-theme='light'] {
+            color-scheme: light;
             --bs-body-bg: #fff;
             --my-gray-color: #f6f5f4;
             --my-dark-gray-color: #eaeaea;
@@ -106,6 +173,7 @@
         }
 
         [data-bs-theme='dark'] {
+            color-scheme: dark;
             --bs-body-bg: #151515;
             --my-gray-color: #232323;
             --my-dark-gray-color: #1c1c1c;
@@ -121,6 +189,9 @@
 
         /* ========== LAYOUT & SPACING ========== */
         body {
+            background-color: var(--bs-body-bg);
+            color: var(--bs-body-color, var(--my-heading-color));
+            font-family: var(--bs-body-font-family);
             display: flex;
             flex-direction: column;
             min-height: 100dvh;
@@ -334,6 +405,10 @@
             box-shadow: 0 .25rem 1rem rgba(0, 0, 0, .175);
         }
 
+        .my-dropdown .dropdown-menu:not(.show) {
+            display: none;
+        }
+
         .my-dropdown .dropdown-item {
             display: flex;
             align-items: center;
@@ -518,6 +593,11 @@
             font-size: 1.125rem;
         }
 
+        .my-lightbox-error {
+            color: #fff;
+            text-align: center;
+        }
+
         /* ========== MODAL ========== */
         .modal-backdrop {
             --bs-backdrop-opacity: .75;
@@ -558,7 +638,7 @@
     </style>
 </head>
 
-<body x-data>
+<body>
     <svg xmlns="http://www.w3.org/2000/svg" class="d-none">
         <!-- Icons from https://icons.getbootstrap.com -->
         <symbol id="android" viewBox="0 0 16 16">
@@ -619,35 +699,35 @@
             <path d="M6.271 5.055a.5.5 0 0 1 .52.038l3.5 2.5a.5.5 0 0 1 0 .814l-3.5 2.5A.5.5 0 0 1 6 10.5v-5a.5.5 0 0 1 .271-.445"/>
         </symbol>
     </svg>
-<header class="navbar my-navbar navbar-expand" x-data>
+<header class="navbar my-navbar navbar-expand">
     <div class="container my-container px-3">
         <div class="navbar-collapse navbar-content">
             <ul class="navbar-nav w-100 gap-2">
                 <li class="nav-item" id="nav-back" hidden>
                     <button class="nav-link my-nav-outline my-nav-secondary" id="btn-back" type="button">
                         <svg class="bi"><use href="#arrow-left"></use></svg>
-                        <span class="my-nav-link-text" x-text="$t('back')">Назад</span>
+                        <span class="my-nav-link-text" data-i18n="back">Назад</span>
                     </button>
                 </li>
                 <li class="nav-item" id="nav-support">
                     <a class="nav-link my-nav-outline my-nav-secondary" href="https://t.me/surf_vpn_1"
                         rel="noopener noreferrer" target="_blank">
                         <svg class="bi"><use href="#box-arrow-up-right"></use></svg>
-                        <span class="my-nav-link-text" x-text="$t('support')">Поддержка</span>
+                        <span class="my-nav-link-text" data-i18n="support">Поддержка</span>
                     </a>
                 </li>
                 <li class="nav-item dropdown my-dropdown ms-auto" id="nav-guide">
                     <button class="nav-link my-nav-outline my-nav-secondary dropdown-toggle" id="btn-guide" type="button"
-                        data-bs-toggle="dropdown" aria-expanded="false">
+                        aria-expanded="false">
                         <svg class="bi my-nav-link-icon">
                             <use href="#android"></use>
                         </svg>
                         <span class="my-nav-link-text"></span>
                     </button>
-                    <ul class="dropdown-menu dropdown-menu-end" role="tablist">
+                    <ul class="dropdown-menu dropdown-menu-end" data-bs-popper="static" role="tablist">
                 <li>
                     <button class="dropdown-item my-dropdown-item-guide" id="btn-guide-ios-tab" type="button"
-                        data-bs-target="#tab-ios" data-bs-toggle="tab" role="tab" aria-controls="tab-ios"
+                        data-bs-target="#tab-ios" role="tab" aria-controls="tab-ios"
                         aria-selected="false">
                         <svg class="bi my-dropdown-item-icon">
                             <use href="#apple"></use>
@@ -660,7 +740,7 @@
                 </li>
                 <li>
                     <button class="dropdown-item my-dropdown-item-guide active" id="btn-guide-android-tab"
-                        type="button" data-bs-target="#tab-android" data-bs-toggle="tab" role="tab"
+                        type="button" data-bs-target="#tab-android" role="tab"
                         aria-controls="tab-android" aria-selected="true">
                         <svg class="bi my-dropdown-item-icon">
                             <use href="#android"></use>
@@ -673,12 +753,12 @@
                 </li>
                 <li>
                     <button class="dropdown-item my-dropdown-item-guide" id="btn-guide-macos-tab" type="button"
-                        data-bs-target="#tab-macos" data-bs-toggle="tab" role="tab" aria-controls="tab-macos"
+                        data-bs-target="#tab-macos" role="tab" aria-controls="tab-macos"
                         aria-selected="false">
                         <svg class="bi my-dropdown-item-icon">
                             <use href="#apple"></use>
                         </svg>
-                        <span x-text="$t('macos')"></span>
+                        <span data-i18n="macos"></span>
                         <svg class="bi my-dropdown-item-check">
                             <use href="#check-lg"></use>
                         </svg>
@@ -686,12 +766,12 @@
                 </li>
                 <li>
                     <button class="dropdown-item my-dropdown-item-guide" id="btn-guide-pc-tab" type="button"
-                        data-bs-target="#tab-pc" data-bs-toggle="tab" role="tab" aria-controls="tab-pc"
+                        data-bs-target="#tab-pc" role="tab" aria-controls="tab-pc"
                         aria-selected="false">
                         <svg class="bi my-dropdown-item-icon">
                             <use href="#pc-display"></use>
                         </svg>
-                        <span x-text="$t('pc')"></span>
+                        <span data-i18n="pc"></span>
                         <svg class="bi my-dropdown-item-check">
                             <use href="#check-lg"></use>
                         </svg>
@@ -699,12 +779,12 @@
                 </li>
                 <li>
                     <button class="dropdown-item my-dropdown-item-guide" id="btn-guide-tv-tab" type="button"
-                        data-bs-target="#tab-tv" data-bs-toggle="tab" role="tab" aria-controls="tab-tv"
+                        data-bs-target="#tab-tv" role="tab" aria-controls="tab-tv"
                         aria-selected="false">
                         <svg class="bi my-dropdown-item-icon">
                             <use href="#tv-display"></use>
                         </svg>
-                        <span x-text="$t('tv')"></span>
+                        <span data-i18n="tv"></span>
                         <svg class="bi my-dropdown-item-check">
                             <use href="#check-lg"></use>
                         </svg>
@@ -716,22 +796,22 @@
         </div>
     </div>
 </header>
-    <div class="container my-container px-3" x-data>
+    <div class="container my-container px-3">
         <div class="tab-content" id="page-main" role="tablist">
-            <div id="tab-android" class="tab-pane my-tab-pane fade show active" aria-labelledby="btn-guide-android-tab" role="tabpanel" x-data="androidCopyLink">
+            <div id="tab-android" class="tab-pane my-tab-pane fade show active" aria-labelledby="btn-guide-android-tab" role="tabpanel">
                 <div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 g-3">
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.first.title')">
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.android.first.title">
                             </h5>
-                            <p class="my-text-content" x-html="$t('guideContent.android.first.text')"></p>
+                            <p class="my-text-content" data-i18n-html="guideContent.android.first.text"></p>
                             <div class="d-flex flex-wrap gap-2">
                                 <a class="btn my-btn-primary"
                                     href="https://github.com/Happ-proxy/happ-android/releases/download/4.11.2/Happ.apk" role="button"
                                     rel="noopener noreferrer" target="_blank">
                                     <svg class="bi"><use href="#download"></use></svg>
-                                    <span class="fw-semibold" x-text="$t('downloadApp')">Скачать</span>
+                                    <span class="fw-semibold" data-i18n="downloadApp">Скачать</span>
                                 </a>
                             </div>
                         </div>
@@ -739,32 +819,37 @@
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.second.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.android.second.text')"></p>
-                            <button class="btn my-btn-primary fw-semibold" @click="copySubscriptionLink" :disabled="isLinkCopied">
-                                <svg class="bi" x-show="!isLinkCopied"><use href="#clipboard"></use></svg>
-                                <svg class="bi" x-show="isLinkCopied"><use href="#check-lg"></use></svg>
-                                <span x-text="isLinkCopied ? $t('copied') : $t('copyLink')"></span>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.android.second.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.android.second.text"></p>
+                            <button class="btn my-btn-primary fw-semibold" type="button" data-copy-subscription>
+                                <svg class="bi"><use href="#clipboard"></use></svg>
+                                <span data-i18n="copyLink"></span>
                             </button>
+                            <div class="mt-2" data-manual-copy hidden>
+                                <label class="my-text-content w-100">
+                                    <span data-i18n="copyManually"></span>
+                                    <textarea class="form-control mt-1" rows="2" readonly></textarea>
+                                </label>
+                            </div>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.third.title')">
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.android.third.title">
                             </h5>
-                            <p class="my-text-content mb-0" x-html="$t('guideContent.android.third.text')"></p>
+                            <p class="my-text-content mb-0" data-i18n-html="guideContent.android.third.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.android.fourth.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.android.fourth.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.android.fourth.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.android.fourth.text"></p>
                             <a class="btn my-btn-primary" href="https://t.me/surf_vpn_info/196"
                                 role="button" rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#box-arrow-up-right"></use></svg>
-                                <span class="fw-semibold" x-text="$t('fixInstr')">Открыть</span>
+                                <span class="fw-semibold" data-i18n="fixInstr">Открыть</span>
                             </a>
                         </div>
                     </div>
@@ -775,72 +860,72 @@
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.ios.first.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.ios.first.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.ios.first.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.ios.first.text"></p>
                             <a class="btn my-btn-primary" href="#region" role="button">
                                 <svg class="bi"><use href="#arrow-right"></use></svg>
-                                <span class="fw-semibold" x-text="$t('fixInstr')">Открыть</span>
+                                <span class="fw-semibold" data-i18n="fixInstr">Открыть</span>
                             </a>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.ios.second.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.ios.second.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.ios.second.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.ios.second.text"></p>
                             <a class="btn my-btn-primary" href="https://apps.apple.com/app/id6504287215"
                                 role="button" rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#download"></use></svg>
-                                <span class="fw-semibold" x-text="$t('downloadApp')">Скачать</span>
+                                <span class="fw-semibold" data-i18n="downloadApp">Скачать</span>
                             </a>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.ios.third.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.ios.third.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.ios.third.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.ios.third.text"></p>
                             <a class="btn my-btn-primary fw-semibold" id="sub-url-ios" role="button"
                                 rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#link"></use></svg>
-                                <span x-text="$t('addSubscription')">Добавить</span>
+                                <span data-i18n="addSubscription">Добавить</span>
                             </a>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.ios.fourth.title')"></h5>
-                            <p class="my-text-content mb-0" x-html="$t('guideContent.ios.fourth.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.ios.fourth.title"></h5>
+                            <p class="my-text-content mb-0" data-i18n-html="guideContent.ios.fourth.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.ios.fifth.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.ios.fifth.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.ios.fifth.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.ios.fifth.text"></p>
                             <a class="btn my-btn-primary" href="https://t.me/surf_vpn_info/196"
                                 role="button" rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#box-arrow-up-right"></use></svg>
-                                <span class="fw-semibold" x-text="$t('fixInstr')">Открыть</span>
+                                <span class="fw-semibold" data-i18n="fixInstr">Открыть</span>
                             </a>
                         </div>
                     </div>
                 </div>
             </div>
-            <div id="tab-pc" class="tab-pane my-tab-pane fade" aria-labelledby="btn-guide-pc-tab" role="tabpanel" x-data="androidCopyLink">
+            <div id="tab-pc" class="tab-pane my-tab-pane fade" aria-labelledby="btn-guide-pc-tab" role="tabpanel">
                 <div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 g-3">
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.pc.first.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.pc.first.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.pc.first.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.pc.first.text"></p>
                             <div class="d-flex flex-wrap gap-2">
                                 <a class="btn my-btn-primary"
                                     href="https://github.com/Happ-proxy/happ-desktop/releases/download/4.7.2/setup-Happ.x64.exe"
                                     role="button" rel="noopener noreferrer">
                                     <svg class="bi"><use href="#download"></use></svg>
-                                    <span class="fw-semibold" x-text="$t('downloadApp')">Скачать</span>
+                                    <span class="fw-semibold" data-i18n="downloadApp">Скачать</span>
                                 </a>
                             </div>
                         </div>
@@ -848,38 +933,43 @@
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.pc.second.title')"></h5>
-                            <p class="my-text-content mb-0" x-html="$t('guideContent.pc.second.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.pc.second.title"></h5>
+                            <p class="my-text-content mb-0" data-i18n-html="guideContent.pc.second.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.pc.third.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.pc.third.text')"></p>
-                            <button class="btn my-btn-primary fw-semibold" @click="copySubscriptionLink" :disabled="isLinkCopied">
-                                <svg class="bi" x-show="!isLinkCopied"><use href="#clipboard"></use></svg>
-                                <svg class="bi" x-show="isLinkCopied"><use href="#check-lg"></use></svg>
-                                <span x-text="isLinkCopied ? $t('copied') : $t('copyLink')"></span>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.pc.third.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.pc.third.text"></p>
+                            <button class="btn my-btn-primary fw-semibold" type="button" data-copy-subscription>
+                                <svg class="bi"><use href="#clipboard"></use></svg>
+                                <span data-i18n="copyLink"></span>
                             </button>
+                            <div class="mt-2" data-manual-copy hidden>
+                                <label class="my-text-content w-100">
+                                    <span data-i18n="copyManually"></span>
+                                    <textarea class="form-control mt-1" rows="2" readonly></textarea>
+                                </label>
+                            </div>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.pc.fourth.title')"></h5>
-                            <p class="my-text-content mb-0" x-html="$t('guideContent.pc.fourth.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.pc.fourth.title"></h5>
+                            <p class="my-text-content mb-0" data-i18n-html="guideContent.pc.fourth.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.pc.fifth.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.pc.fifth.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.pc.fifth.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.pc.fifth.text"></p>
                             <a class="btn my-btn-primary" href="https://t.me/surf_vpn_info/196"
                                 role="button" rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#box-arrow-up-right"></use></svg>
-                                <span class="fw-semibold" x-text="$t('fixInstr')">Открыть</span>
+                                <span class="fw-semibold" data-i18n="fixInstr">Открыть</span>
                             </a>
                         </div>
                     </div> 
@@ -890,123 +980,128 @@
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.tv.first.title')">
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.tv.first.title">
                             </h5>
-                            <p class="my-text-content" x-html="$t('guideContent.tv.first.text')"></p>
+                            <p class="my-text-content" data-i18n-html="guideContent.tv.first.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.tv.second.title')">
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.tv.second.title">
                             </h5>
-                            <p class="my-text-content" x-html="$t('guideContent.tv.second.text')"></p>
+                            <p class="my-text-content" data-i18n-html="guideContent.tv.second.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.tv.third.title')">
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.tv.third.title">
                             </h5>
-                            <p class="my-text-content" x-html="$t('guideContent.tv.third.text')"></p>
+                            <p class="my-text-content" data-i18n-html="guideContent.tv.third.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.tv.fourth.title')">
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.tv.fourth.title">
                             </h5>
-                            <p class="my-text-content mb-0" x-html="$t('guideContent.tv.fourth.text')"></p>
+                            <p class="my-text-content mb-0" data-i18n-html="guideContent.tv.fourth.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.tv.fifth.title')">
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.tv.fifth.title">
                             </h5>
-                            <p class="my-text-content mb-0" x-html="$t('guideContent.tv.fifth.text')"></p>
+                            <p class="my-text-content mb-0" data-i18n-html="guideContent.tv.fifth.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.tv.sixth.title')">
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.tv.sixth.title">
                             </h5>
-                            <p class="my-text-content" x-html="$t('guideContent.tv.sixth.text')"></p>
+                            <p class="my-text-content" data-i18n-html="guideContent.tv.sixth.text"></p>
                             <a class="btn my-btn-primary" href="https://t.me/surf_vpn_info/196"
                                 role="button" rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#box-arrow-up-right"></use></svg>
-                                <span class="fw-semibold" x-text="$t('fixInstr')">Открыть</span>
+                                <span class="fw-semibold" data-i18n="fixInstr">Открыть</span>
                             </a>
                         </div>
                     </div>
                 </div>
             </div>
-            <div id="tab-macos" class="tab-pane my-tab-pane fade" aria-labelledby="btn-guide-macos-tab" role="tabpanel" x-data="androidCopyLink">
+            <div id="tab-macos" class="tab-pane my-tab-pane fade" aria-labelledby="btn-guide-macos-tab" role="tabpanel">
                 <div class="row row-cols-1 row-cols-sm-2 row-cols-lg-3 g-3">
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.macos.first.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.macos.first.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.macos.first.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.macos.first.text"></p>
                             <a class="btn my-btn-primary" href="#region" role="button">
                                 <svg class="bi"><use href="#arrow-right"></use></svg>
-                                <span class="fw-semibold" x-text="$t('fixInstr')">Открыть</span>
+                                <span class="fw-semibold" data-i18n="fixInstr">Открыть</span>
                             </a>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.macos.second.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.macos.second.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.macos.second.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.macos.second.text"></p>
                             <a class="btn my-btn-primary" href="https://apps.apple.com/app/id6504287215"
                                 role="button" rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#download"></use></svg>
-                                <span class="fw-semibold" x-text="$t('downloadApp')">Скачать</span>
+                                <span class="fw-semibold" data-i18n="downloadApp">Скачать</span>
                             </a>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.macos.third.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.macos.third.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.macos.third.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.macos.third.text"></p>
                             <a class="btn my-btn-primary" href="https://github.com/Happ-proxy/happ-desktop/releases/latest/download/Happ.macOS.universal.dmg"
                                 role="button" rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#download"></use></svg>
-                                <span class="fw-semibold" x-text="$t('downloadApp')">Скачать</span>
+                                <span class="fw-semibold" data-i18n="downloadApp">Скачать</span>
                             </a>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.macos.fourth.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.macos.fourth.text')"></p>
-                            <button class="btn my-btn-primary fw-semibold" @click="copySubscriptionLink" :disabled="isLinkCopied">
-                                <svg class="bi" x-show="!isLinkCopied"><use href="#clipboard"></use></svg>
-                                <svg class="bi" x-show="isLinkCopied"><use href="#check-lg"></use></svg>
-                                <span x-text="isLinkCopied ? $t('copied') : $t('copyLink')"></span>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.macos.fourth.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.macos.fourth.text"></p>
+                            <button class="btn my-btn-primary fw-semibold" type="button" data-copy-subscription>
+                                <svg class="bi"><use href="#clipboard"></use></svg>
+                                <span data-i18n="copyLink"></span>
                             </button>
+                            <div class="mt-2" data-manual-copy hidden>
+                                <label class="my-text-content w-100">
+                                    <span data-i18n="copyManually"></span>
+                                    <textarea class="form-control mt-1" rows="2" readonly></textarea>
+                                </label>
+                            </div>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.macos.fifth.title')"></h5>
-                            <p class="my-text-content mb-0" x-html="$t('guideContent.macos.fifth.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.macos.fifth.title"></h5>
+                            <p class="my-text-content mb-0" data-i18n-html="guideContent.macos.fifth.text"></p>
                         </div>
                     </div>
                     <div class="col">
                         <div class="my-block-big h-100">
                             <span class="my-step-counter mb-1"></span>
-                            <h5 class="my-text-heading fw-semibold" x-text="$t('guideContent.macos.sixth.title')"></h5>
-                            <p class="my-text-content" x-html="$t('guideContent.macos.sixth.text')"></p>
+                            <h5 class="my-text-heading fw-semibold" data-i18n="guideContent.macos.sixth.title"></h5>
+                            <p class="my-text-content" data-i18n-html="guideContent.macos.sixth.text"></p>
                             <a class="btn my-btn-primary" href="https://t.me/surf_vpn_info/196"
                                 role="button" rel="noopener noreferrer" target="_blank">
                                 <svg class="bi"><use href="#box-arrow-up-right"></use></svg>
-                                <span class="fw-semibold" x-text="$t('fixInstr')">Открыть</span>
+                                <span class="fw-semibold" data-i18n="fixInstr">Открыть</span>
                             </a>
                         </div>
                     </div>
@@ -1015,16 +1110,16 @@
         </div>
         <div class="my-tab-pane mt-3" id="page-region" hidden>
             <div class="my-block-big pt-3">
-                <h5 class="my-text-heading fw-semibold" x-text="$t('region.title')"></h5>
-                <p class="my-text-content" x-html="$t('region.text')"></p>
+                <h5 class="my-text-heading fw-semibold" data-i18n="region.title"></h5>
+                <p class="my-text-content" data-i18n-html="region.text"></p>
                 <div class="d-flex flex-wrap gap-2">
                     <button class="btn my-btn-primary fw-semibold" id="btn-region-instruction" type="button" aria-pressed="false">
                         <svg class="bi"><use href="#file-text"></use></svg>
-                        <span x-text="$t('region.instruction')">Инструкция</span>
+                        <span data-i18n="region.instruction">Инструкция</span>
                     </button>
                     <button class="btn my-btn-primary fw-semibold" id="btn-region-video" type="button">
                         <svg class="bi"><use href="#play-circle"></use></svg>
-                        <span x-text="$t('region.video')">Видеоинструкция</span>
+                        <span data-i18n="region.video">Видеоинструкция</span>
                     </button>
                 </div>
             </div>
@@ -1032,26 +1127,26 @@
                 <div class="col">
                     <div class="my-block-big h-100">
                         <span class="my-step-counter mb-1"></span>
-                        <h5 class="my-text-heading fw-semibold" x-text="$t('region.steps.first.title')"></h5>
-                        <p class="my-text-content mb-0" x-html="$t('region.steps.first.text')"></p>
+                        <h5 class="my-text-heading fw-semibold" data-i18n="region.steps.first.title"></h5>
+                        <p class="my-text-content mb-0" data-i18n-html="region.steps.first.text"></p>
                         <div class="my-screenshots">
                             <figure class="my-screenshot">
                                 <a href="/media/01-appstore-profile.png" target="_blank" rel="noopener noreferrer">
                                     <img src="/media/01-appstore-profile.png" alt="" width="576" height="1192" loading="lazy" decoding="async">
                                 </a>
-                                <figcaption x-text="$t('region.steps.first.shot1')"></figcaption>
+                                <figcaption data-i18n="region.steps.first.shot1"></figcaption>
                             </figure>
                             <figure class="my-screenshot">
                                 <a href="/media/02-account.png" target="_blank" rel="noopener noreferrer">
                                     <img src="/media/02-account.png" alt="" width="576" height="1192" loading="lazy" decoding="async">
                                 </a>
-                                <figcaption x-text="$t('region.steps.first.shot2')"></figcaption>
+                                <figcaption data-i18n="region.steps.first.shot2"></figcaption>
                             </figure>
                             <figure class="my-screenshot">
                                 <a href="/media/03-country-row.png" target="_blank" rel="noopener noreferrer">
                                     <img src="/media/03-country-row.png" alt="" width="576" height="1192" loading="lazy" decoding="async">
                                 </a>
-                                <figcaption x-text="$t('region.steps.first.shot3')"></figcaption>
+                                <figcaption data-i18n="region.steps.first.shot3"></figcaption>
                             </figure>
                         </div>
                     </div>
@@ -1059,20 +1154,20 @@
                 <div class="col">
                     <div class="my-block-big h-100">
                         <span class="my-step-counter mb-1"></span>
-                        <h5 class="my-text-heading fw-semibold" x-text="$t('region.steps.second.title')"></h5>
-                        <p class="my-text-content mb-0" x-html="$t('region.steps.second.text')"></p>
+                        <h5 class="my-text-heading fw-semibold" data-i18n="region.steps.second.title"></h5>
+                        <p class="my-text-content mb-0" data-i18n-html="region.steps.second.text"></p>
                         <div class="my-screenshots">
                             <figure class="my-screenshot">
                                 <a href="/media/04-kazakhstan.png" target="_blank" rel="noopener noreferrer">
                                     <img src="/media/04-kazakhstan.png" alt="" width="576" height="1192" loading="lazy" decoding="async">
                                 </a>
-                                <figcaption x-text="$t('region.steps.second.shot1')"></figcaption>
+                                <figcaption data-i18n="region.steps.second.shot1"></figcaption>
                             </figure>
                             <figure class="my-screenshot">
                                 <a href="/media/05-continue.png" target="_blank" rel="noopener noreferrer">
                                     <img src="/media/05-continue.png" alt="" width="576" height="1192" loading="lazy" decoding="async">
                                 </a>
-                                <figcaption x-text="$t('region.steps.second.shot2')"></figcaption>
+                                <figcaption data-i18n="region.steps.second.shot2"></figcaption>
                             </figure>
                         </div>
                     </div>
@@ -1080,14 +1175,14 @@
                 <div class="col">
                     <div class="my-block-big h-100">
                         <span class="my-step-counter mb-1"></span>
-                        <h5 class="my-text-heading fw-semibold" x-text="$t('region.steps.third.title')"></h5>
-                        <p class="my-text-content mb-0" x-html="$t('region.steps.third.text')"></p>
+                        <h5 class="my-text-heading fw-semibold" data-i18n="region.steps.third.title"></h5>
+                        <p class="my-text-content mb-0" data-i18n-html="region.steps.third.text"></p>
                         <div class="my-screenshots">
                             <figure class="my-screenshot">
                                 <a href="/media/06-terms.png" target="_blank" rel="noopener noreferrer">
                                     <img src="/media/06-terms.png" alt="" width="576" height="1192" loading="lazy" decoding="async">
                                 </a>
-                                <figcaption x-text="$t('region.steps.third.shot1')"></figcaption>
+                                <figcaption data-i18n="region.steps.third.shot1"></figcaption>
                             </figure>
                         </div>
                     </div>
@@ -1095,14 +1190,14 @@
                 <div class="col">
                     <div class="my-block-big h-100">
                         <span class="my-step-counter mb-1"></span>
-                        <h5 class="my-text-heading fw-semibold" x-text="$t('region.steps.fourth.title')"></h5>
-                        <p class="my-text-content mb-0" x-html="$t('region.steps.fourth.text')"></p>
+                        <h5 class="my-text-heading fw-semibold" data-i18n="region.steps.fourth.title"></h5>
+                        <p class="my-text-content mb-0" data-i18n-html="region.steps.fourth.text"></p>
                         <div class="my-screenshots">
                             <figure class="my-screenshot">
                                 <a href="/media/07-payment-none.png" target="_blank" rel="noopener noreferrer">
                                     <img src="/media/07-payment-none.png" alt="" width="576" height="1192" loading="lazy" decoding="async">
                                 </a>
-                                <figcaption x-text="$t('region.steps.fourth.shot1')"></figcaption>
+                                <figcaption data-i18n="region.steps.fourth.shot1"></figcaption>
                             </figure>
                         </div>
                     </div>
@@ -1110,22 +1205,22 @@
                 <div class="col">
                     <div class="my-block-big h-100">
                         <span class="my-step-counter mb-1"></span>
-                        <h5 class="my-text-heading fw-semibold" x-text="$t('region.steps.fifth.title')"></h5>
-                        <p class="my-text-content" x-html="$t('region.steps.fifth.text')"></p>
+                        <h5 class="my-text-heading fw-semibold" data-i18n="region.steps.fifth.title"></h5>
+                        <p class="my-text-content" data-i18n-html="region.steps.fifth.text"></p>
                         <button class="btn my-btn-primary fw-semibold" id="btn-back-step" type="button">
                             <svg class="bi"><use href="#arrow-left"></use></svg>
-                            <span x-text="$t('back')">Назад</span>
+                            <span data-i18n="back">Назад</span>
                         </button>
                     </div>
                 </div>
                 <div class="col">
                     <div class="my-block-big h-100 pt-3">
-                        <h5 class="my-text-heading fw-semibold" x-text="$t('region.help.title')"></h5>
-                        <p class="my-text-content" x-html="$t('region.help.text')"></p>
+                        <h5 class="my-text-heading fw-semibold" data-i18n="region.help.title"></h5>
+                        <p class="my-text-content" data-i18n-html="region.help.text"></p>
                         <a class="btn my-btn-primary" href="https://support.apple.com/ru-ru/118283"
                             role="button" rel="noopener noreferrer" target="_blank">
                             <svg class="bi"><use href="#box-arrow-up-right"></use></svg>
-                            <span class="fw-semibold" x-text="$t('region.help.more')">Подробнее</span>
+                            <span class="fw-semibold" data-i18n="region.help.more">Подробнее</span>
                         </a>
                     </div>
                 </div>
@@ -1138,6 +1233,7 @@
         </button>
         <img alt="" hidden>
         <video controls playsinline muted preload="none" hidden></video>
+        <p class="my-lightbox-error" role="status" data-i18n="region.mediaError" hidden></p>
     </div>
     <script>
         const SUB_URL_SCHEMES = {
@@ -1169,6 +1265,7 @@
             if (tabPane) {
                 document.querySelectorAll('.tab-pane').forEach(pane => {
                     pane.classList.remove('show', 'active');
+                    pane.hidden = pane !== tabPane;
                 });
                 tabPane.classList.add('show', 'active');
             }
@@ -1177,6 +1274,7 @@
                 const isActive = el === item;
                 el.classList.toggle('active', isActive);
                 el.setAttribute('aria-selected', isActive ? 'true' : 'false');
+                el.tabIndex = isActive ? 0 : -1;
             });
 
             const btnIcon = btn && btn.querySelector('.my-nav-link-icon use');
@@ -1188,13 +1286,56 @@
             const btnText = btn && btn.querySelector('.my-nav-link-text');
             const itemText = item.querySelector('span');
             if (btnText && itemText) {
-                btnText.replaceChildren(itemText.cloneNode(true));
+                btnText.textContent = itemText.textContent;
             }
         }
 
         (function initPlatform() {
-            document.querySelectorAll('.my-dropdown-item-guide').forEach(item => {
-                item.addEventListener('click', () => setActivePlatform(item));
+            const navGuide = document.getElementById('nav-guide');
+            const guideButton = document.getElementById('btn-guide');
+            const guideMenu = navGuide.querySelector('.dropdown-menu');
+            const items = [...guideMenu.querySelectorAll('.my-dropdown-item-guide')];
+
+            function setDropdown(open) {
+                guideMenu.classList.toggle('show', open);
+                guideButton.classList.toggle('show', open);
+                guideButton.setAttribute('aria-expanded', String(open));
+            }
+
+            items.forEach(item => {
+                item.addEventListener('click', () => {
+                    setActivePlatform(item);
+                    setDropdown(false);
+                    guideButton.focus();
+                });
+            });
+
+            guideButton.addEventListener('click', () => {
+                setDropdown(!guideMenu.classList.contains('show'));
+            });
+
+            document.addEventListener('click', event => {
+                if (!guideButton.contains(event.target)) setDropdown(false);
+            });
+
+            document.addEventListener('focusin', event => {
+                if (!navGuide.contains(event.target)) setDropdown(false);
+            });
+
+            navGuide.addEventListener('keydown', event => {
+                if (event.key === 'Escape' && guideMenu.classList.contains('show')) {
+                    event.preventDefault();
+                    setDropdown(false);
+                    guideButton.focus();
+                } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                    event.preventDefault();
+                    setDropdown(true);
+                    const index = items.indexOf(document.activeElement);
+                    const step = event.key === 'ArrowDown' ? 1 : -1;
+                    let next = Math.max(0, Math.min(items.length - 1, index + step));
+                    if (index < 0 && step === -1) next = items.length - 1;
+                    items[next].focus();
+                }
             });
 
             const selectedItem =
@@ -1211,12 +1352,14 @@
         })();
 
         (function initRegionPage() {
-            let openedFromPage = false;
+            let backPending = false;
             const lightbox = document.getElementById('lightbox');
             const lightboxImg = lightbox.querySelector('img');
             const lightboxVideo = lightbox.querySelector('video');
+            const lightboxError = lightbox.querySelector('.my-lightbox-error');
 
             function hideLightbox() {
+                if (lightbox.hidden) return;
                 lightbox.hidden = true;
                 lightboxImg.hidden = true;
                 lightboxImg.removeAttribute('src');
@@ -1224,49 +1367,77 @@
                 lightboxVideo.pause();
                 lightboxVideo.removeAttribute('src');
                 lightboxVideo.load();
+                lightboxError.hidden = true;
                 document.body.style.overflow = '';
             }
 
-            function openLightbox(media, src) {
-                if (!lightbox.hidden) return;
+            function showLightbox(type, src) {
+                const media = type === 'video' ? lightboxVideo : lightboxImg;
+                if (!lightbox.hidden && media.getAttribute('src') === src) return;
+                hideLightbox();
                 media.src = src;
                 media.hidden = false;
                 lightbox.hidden = false;
                 document.body.style.overflow = 'hidden';
-                history.pushState({ lightbox: true }, '');
                 if (media === lightboxVideo) {
                     media.focus();
                     media.play().catch(() => {});
                 }
             }
 
+            function openLightbox(type, src) {
+                if (!lightbox.hidden || backPending) return;
+                history.pushState({ ...history.state, lightbox: { type, src } }, '');
+                showLightbox(type, src);
+            }
+
+            function navigateBack() {
+                if (backPending) return;
+                backPending = true;
+                history.back();
+            }
+
             function closeLightbox() {
-                if (history.state && history.state.lightbox) {
-                    history.back();
+                if (history.state?.lightbox) {
+                    navigateBack();
                 } else {
                     hideLightbox();
                 }
             }
 
             function showPage() {
-                hideLightbox();
                 const isRegion = location.hash === '#region';
-                document.getElementById('page-main').hidden = isRegion;
+                const mainPage = document.getElementById('page-main');
+                const pageChanged = mainPage.hidden !== isRegion;
+                mainPage.hidden = isRegion;
                 document.getElementById('page-region').hidden = !isRegion;
                 document.getElementById('nav-support').hidden = isRegion;
                 document.getElementById('nav-guide').hidden = isRegion;
                 document.getElementById('nav-back').hidden = !isRegion;
-                window.scrollTo(0, 0);
+                if (pageChanged) window.scrollTo(0, 0);
+
+                const media = history.state?.lightbox;
+                if (isRegion && media?.src) {
+                    showLightbox(media.type, media.src);
+                } else {
+                    hideLightbox();
+                }
             }
 
             document.querySelectorAll('a[href="#region"]').forEach(link => {
-                link.addEventListener('click', () => { openedFromPage = true; });
+                link.addEventListener('click', event => {
+                    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    history.pushState({ regionFromPage: true }, '', '#region');
+                    showPage();
+                });
             });
 
             function goBack() {
-                if (openedFromPage) {
-                    openedFromPage = false;
-                    history.back();
+                if (!lightbox.hidden) {
+                    closeLightbox();
+                } else if (history.state?.regionFromPage) {
+                    navigateBack();
                 } else {
                     history.replaceState(null, '', location.pathname + location.search);
                     showPage();
@@ -1286,19 +1457,28 @@
             document.querySelectorAll('.my-screenshot a').forEach(link => {
                 link.addEventListener('click', event => {
                     event.preventDefault();
-                    openLightbox(lightboxImg, link.href);
+                    openLightbox('image', link.href);
                 });
             });
 
             document.getElementById('btn-region-video').addEventListener('click', () => {
-                openLightbox(lightboxVideo, '/media/happ-instrukciya-720x1280-web.mp4');
+                openLightbox('video', '/media/happ-instrukciya-720x1280-web.mp4');
+            });
+
+            [lightboxImg, lightboxVideo].forEach(media => {
+                media.addEventListener('error', () => {
+                    if (lightbox.hidden || media.hidden) return;
+                    media.hidden = true;
+                    lightboxError.hidden = false;
+                });
             });
 
             lightbox.addEventListener('click', event => {
                 if (event.target !== lightboxVideo) closeLightbox();
             });
             window.addEventListener('popstate', () => {
-                if (!lightbox.hidden) hideLightbox();
+                backPending = false;
+                showPage();
             });
             document.addEventListener('keydown', event => {
                 if (event.key === 'Escape' && !lightbox.hidden) closeLightbox();
@@ -1308,12 +1488,6 @@
             showPage();
         })();
     </script>
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" crossorigin="anonymous" defer
-        integrity="sha384-YvpcrYf0tY3lHB60NNkmXc5s9fDVZLESaAA55NDzOxhy9GkcIdslK1eN7N6jIeHz"></script>
-    <script src="https://cdn.jsdelivr.net/npm/alpinejs-i18n@2.x.x/dist/cdn.min.js" defer
-        onerror="this.onerror=null;this.src='https://unpkg.com/alpinejs-i18n@2/dist/cdn.min.js'"></script>
-    <script src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js" defer
-        onerror="this.onerror=null;this.src='https://unpkg.com/alpinejs@3/dist/cdn.min.js'"></script>
     <script>
         const DEFAULT_LOCALE = 'en';
         const MESSAGES = {
@@ -1321,6 +1495,8 @@
                 support: 'Support',
                 copyLink: 'Copy',
                 copied: 'Copied',
+                copyFailed: 'Failed to copy',
+                copyManually: 'Select and copy the link manually.',
                 pc: 'Windows',
                 macos: 'MacOS',
                 tv: 'Android TV',
@@ -1333,6 +1509,7 @@
                     text: `Choose a convenient format: step-by-step guide with screenshots or video.`,
                     instruction: 'Guide',
                     video: 'Video guide',
+                    mediaError: 'Failed to load media.',
                     steps: {
                         first: {
                             title: 'Open account settings',
@@ -1489,6 +1666,8 @@
                 support: 'Поддержка',
                 copyLink: 'Скопировать',
                 copied: 'Скопировано',
+                copyFailed: 'Не удалось скопировать',
+                copyManually: 'Выделите и скопируйте ссылку вручную.',
                 pc: 'Windows',
                 macos: 'MacOS',
                 tv: 'Android TV',
@@ -1501,6 +1680,7 @@
                     text: `Выберите удобный формат: пошаговая инструкция со скриншотами или видео.`,
                     instruction: 'Инструкция',
                     video: 'Видеоинструкция',
+                    mediaError: 'Не удалось загрузить медиафайл.',
                     steps: {
                         first: {
                             title: 'Откройте настройки аккаунта',
@@ -1660,74 +1840,80 @@
             const urlLang = urlParams.get('lang');
             if (urlLang === 'en' || urlLang === 'ru') return urlLang;
 
-            try {
-                const tgLang = window.Telegram?.WebApp?.initDataUnsafe?.user?.language_code;
-                if (tgLang) return tgLang.startsWith('ru') ? 'ru' : 'en';
-            } catch (e) {
-                console.warn('Telegram error:', e);
-            }
-
             const browserLang = (navigator.language || navigator.userLanguage || 'en').toLowerCase();
             const russianLanguageCodes = ['ru', 'ru-ru', 'ru_ru', 'by', 'kz', 'kg', 'uz'];
             return russianLanguageCodes.some(code => browserLang.includes(code)) ? 'ru' : 'en';
         }
 
-        document.addEventListener('alpine-i18n:ready', () => {
-            window.AlpineI18n.fallbackLocale = 'en';
-            window.AlpineI18n.create(getUserLocale(), MESSAGES);
-        });
-
-        document.addEventListener('alpine:init', () => {
-            Alpine.data('androidCopyLink', () => ({
-                isLinkCopied: false,
-                async copySubscriptionLink() {
-                    const subscriptionUrl = cleanUrl;
-                    
-                    try {
-                        await navigator.clipboard.writeText(subscriptionUrl);
-                        this.isLinkCopied = true;
-                        setTimeout(() => {
-                            this.isLinkCopied = false;
-                        }, 3000);
-                    } catch (err) {
-                        console.error('Failed to copy:', err);
-                        const tempInput = document.createElement('input');
-                        tempInput.value = subscriptionUrl;
-                        document.body.appendChild(tempInput);
-                        tempInput.select();
-                        document.execCommand('copy');
-                        document.body.removeChild(tempInput);
-                        this.isLinkCopied = true;
-                        setTimeout(() => {
-                            this.isLinkCopied = false;
-                        }, 3000);
-                    }
-                }
-            }));
-        });
-
-        document.addEventListener('alpine:initialized', () => {
-            setActivePlatform(document.querySelector('.my-dropdown-item-guide.active'));
-        });
-
-        setTimeout(() => {
-            if (window.AlpineI18n) return;
+        function applyLocale() {
             const locale = getUserLocale();
-            const msgs = MESSAGES[locale] || MESSAGES[DEFAULT_LOCALE];
-            const resolve = (key) => key.split('.').reduce((o, k) => o?.[k], msgs);
-            document.querySelectorAll('[x-text]').forEach(el => {
-                const key = el.getAttribute('x-text').replace(/^\$t\('(.+)'\)$/, '$1');
-                const val = resolve(key);
-                if (val) el.textContent = val;
+            const messages = MESSAGES[locale] || MESSAGES[DEFAULT_LOCALE];
+            const resolve = key => key.split('.').reduce((value, part) => value?.[part], messages);
+            document.documentElement.lang = locale;
+            document.querySelectorAll('[data-i18n]').forEach(el => {
+                el.textContent = resolve(el.dataset.i18n);
             });
-            document.querySelectorAll('[x-html]').forEach(el => {
-                const key = el.getAttribute('x-html').replace(/^\$t\('(.+)'\)$/, '$1');
-                const val = resolve(key);
-                if (val) el.innerHTML = val;
+            document.querySelectorAll('[data-i18n-html]').forEach(el => {
+                el.innerHTML = resolve(el.dataset.i18nHtml);
             });
-        }, 4000);
+            setActivePlatform(document.querySelector('.my-dropdown-item-guide.active'));
+        }
+
+        async function copySubscriptionLink() {
+            try {
+                await navigator.clipboard.writeText(cleanUrl);
+                return true;
+            } catch (error) {
+                const tempInput = document.createElement('textarea');
+                tempInput.value = cleanUrl;
+                tempInput.readOnly = true;
+                tempInput.style.position = 'fixed';
+                tempInput.style.opacity = '0';
+                const focused = document.activeElement;
+                document.body.appendChild(tempInput);
+                try {
+                    tempInput.focus();
+                    tempInput.select();
+                    return document.execCommand('copy');
+                } catch (error) {
+                    return false;
+                } finally {
+                    tempInput.remove();
+                    focused?.focus();
+                }
+            }
+        }
+
+        document.querySelectorAll('[data-copy-subscription]').forEach(button => {
+            const label = button.querySelector('span');
+            const icon = button.querySelector('use');
+            const manual = button.parentElement.querySelector('[data-manual-copy]');
+            const manualInput = manual.querySelector('textarea');
+            let resetTimer;
+
+            manualInput.value = cleanUrl;
+            manualInput.addEventListener('focus', () => manualInput.select());
+
+            function setCopyState(key, disabled) {
+                label.dataset.i18n = key;
+                label.textContent = MESSAGES[getUserLocale()][key];
+                icon.setAttribute('href', key === 'copied' ? '#check-lg' : '#clipboard');
+                button.disabled = disabled;
+            }
+
+            button.addEventListener('click', async () => {
+                clearTimeout(resetTimer);
+                button.disabled = true;
+                const copied = await copySubscriptionLink();
+                manual.hidden = copied;
+                setCopyState(copied ? 'copied' : 'copyFailed', copied);
+                resetTimer = setTimeout(() => setCopyState('copyLink', false), 3000);
+            });
+        });
+
+        applyLocale();
+        handleUrlParameters();
     </script>
-    <script src="https://telegram.org/js/telegram-web-app.js" defer></script>
 </body>
 
 </html>
