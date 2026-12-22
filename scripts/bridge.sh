@@ -1100,14 +1100,10 @@ confirm_reopen() {
     local remark="$1"
     local node_ip="$2"
     local bridge_ip="$3"
-    local node_domain="$4"
     local confirm
     echo -e "${YELLOW}${WARNING}${NC} Action required"
     echo
     print_reopen_commands "$remark" "$node_ip" "$bridge_ip"
-    echo
-    echo -e "${CYAN}From a network where direct access to the node is available, verify that ${node_domain}${NC}"
-    echo -e "${CYAN}resolves to ${node_ip} and that the VPN connection works directly on TCP port 443.${NC}"
     echo
     read_input confirm "Is direct access to the node verified? (y/n): " "$YELLOW"
     echo
@@ -1150,7 +1146,7 @@ prepare_host_removal() {
 
     echo -e "${GREEN}${CHECK}${NC} Host checked"
     echo
-    confirm_reopen "${HOST_REMARK:-$node_domain}" "$node_ip" "$bridge_ip" "$node_domain"
+    confirm_reopen "${HOST_REMARK:-$node_domain}" "$node_ip" "$bridge_ip"
     restore_panel_host "$node_domain" "$bridge_ip"
     echo
 }
@@ -1234,8 +1230,6 @@ remove_node() {
     echo -e "${PURPLE}===============${NC}"
     echo -e "${GREEN}${CHECK}${NC} Node removed"
     echo -e "${PURPLE}===============${NC}"
-    echo
-    echo -e "${CYAN}Refresh client subscriptions to use the restored host address.${NC}"
     echo
 }
 
