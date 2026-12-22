@@ -659,12 +659,42 @@ fetch_panel_hosts() {
     fi
 }
 
+filter_virtual_bridge_hosts() {
+    local bridge_ip="$1"
+    local candidates host_uuid template_uuid template
+    candidates=$(jq -r --arg ip "$bridge_ip" '
+        .response[] | select(.address == $ip and .port == 443 and
+            (.sni // "") == "" and (.isHidden // false) == false and
+            ((.excludeFromSubscriptionTypes // []) | index("XRAY_JSON")) == null) |
+        select(.xrayJsonTemplateUuid | type == "string") |
+        [.uuid, .xrayJsonTemplateUuid] | @tsv' <<< "$HOSTS_RESPONSE") ||
+        error "Failed to read the host list"
+
+    while IFS=$'\t' read -r host_uuid template_uuid; do
+        [[ "$template_uuid" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || continue
+        if template=$(make_api_request GET "/api/subscription-templates/$template_uuid" 2>/dev/null) &&
+            jq -e --arg uuid "$template_uuid" --arg host "$host_uuid" '
+                .response | .uuid == $uuid and .templateType == "XRAY_JSON" and
+                (.templateJson.remnawave |
+                    (.injectHosts | type == "array" and length > 0 and all(.[];
+                        (.selector | type == "object") and
+                        ((.selectFrom // "HIDDEN") == "HIDDEN" or
+                            (.selector.type == "uuids" and
+                                (.selector.values | type == "array" and index($host) == null))))) and
+                    (.addVirtualHostAsOutbound == null or .addVirtualHostAsOutbound == false))' <<< "$template" >/dev/null 2>&1; then
+            HOSTS_RESPONSE=$(jq -c --arg uuid "$host_uuid" '.response |= map(select(.uuid != $uuid))' <<< "$HOSTS_RESPONSE") ||
+                error "Failed to filter the host list"
+        fi
+    done <<< "$candidates"
+}
+
 find_panel_host() {
     local domain="$1"
     local bridge_ip="$2"
     local allow_bridge="$3"
     local allow_missing="${4:-false}"
     local matches
+    filter_virtual_bridge_hosts "$bridge_ip"
     matches=$(jq -cs --arg domain "${domain,,}" --arg ip "$bridge_ip" '
         .[1].response.inbounds as $inbounds |
         [.[0].response[] | select((.address | ascii_downcase) == $domain or
@@ -1268,8 +1298,6 @@ _remove_bridge_services() {
     echo -e "${PURPLE}=================${NC}"
     echo -e "${GREEN}${CHECK}${NC} Bridge removed"
     echo -e "${PURPLE}=================${NC}"
-    echo
-    echo -e "${CYAN}Refresh client subscriptions to use the restored host addresses.${NC}"
     echo
 }
 
