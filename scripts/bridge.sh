@@ -675,7 +675,10 @@ find_panel_host() {
                 .profileUuid == $host.inbound.configProfileUuid)] as $linked |
             {host: $host, inbound: (if ($linked | length) == 1 then $linked[0] else null end)} |
             select(.inbound.type != "hysteria" or .inbound.network != "hysteria" or
-                .host.address == $ip)]' <<< "$HOSTS_RESPONSE"$'\n'"$INBOUNDS_RESPONSE") ||
+                .host.address == $ip)] |
+        map(select((.host.address | ascii_downcase) == $domain or
+            ((.host.sni // "") | ascii_downcase) == $domain)) as $domain_matches |
+        if ($domain_matches | length) > 0 then $domain_matches else . end' <<< "$HOSTS_RESPONSE"$'\n'"$INBOUNDS_RESPONSE") ||
         error "Failed to read the host list"
     if [ "$allow_missing" = true ] && [ "$matches" = "[]" ]; then
         HOST_JSON=
