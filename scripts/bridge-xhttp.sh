@@ -1397,10 +1397,11 @@ check_xhttp_exit() (
     cd /opt/remnanode || return 1
     docker compose exec -T remnanode sh -c '
         umask 077
-        probe_config=$(mktemp) || exit 1
-        trap '\''rm -f -- "$probe_config"'\'' EXIT
+        probe_dir=$(mktemp -d) || exit 1
+        probe_config="$probe_dir/config.json"
+        trap '\''rm -f -- "$probe_config"; rmdir -- "$probe_dir"'\'' EXIT
         cat > "$probe_config" &&
-            xray run -test -format json -c "$probe_config" >/dev/null &&
+            xray run -test -format json -c "$probe_config" &&
             timeout 20 xray run -format json -c "$probe_config"
     ' <<< "$config" >&2 &
     probe_pid=$!
