@@ -1164,10 +1164,11 @@ check_reality_host_dependencies() {
     local node_uuid="$5"
     local domain="$6"
     local ip="$7"
+    local conflicts conflict template_uuid template
 
-    jq -e --argjson nodes "$nodes" --arg host "$host_uuid" --arg inbound "$inbound_uuid" \
+    conflicts=$(jq -ce --argjson nodes "$nodes" --arg host "$host_uuid" --arg inbound "$inbound_uuid" \
         --arg node "$node_uuid" --arg domain "$domain" --arg ip "$ip" '
-        type == "array" and ($nodes | type == "array") and all(.[];
+        select(type == "array" and ($nodes | type == "array")) | map(select((
             . as $current |
             .uuid == $host or .inbound.configProfileInboundUuid != $inbound or
             (.address != $domain and .address != $ip and .sni == .address and
@@ -1178,8 +1179,25 @@ check_reality_host_dependencies() {
                  .address == $current.address and
                  .configProfile.activeConfigProfileUuid == $current.inbound.configProfileUuid and
                  any(.configProfile.activeInbounds[]?; .uuid == $inbound)))
-        )
-    ' <<< "$hosts" > /dev/null
+        ) | not))
+    ' <<< "$hosts") || return 1
+
+    while IFS= read -r conflict; do
+        template_uuid=$(jq -er '
+            select((.sni // "") == "" and (.isHidden // false) == false and
+                ((.excludeFromSubscriptionTypes // []) | index("XRAY_JSON")) == null) |
+            .xrayJsonTemplateUuid | select(type == "string" and length > 0)
+        ' <<< "$conflict") || return 1
+        [[ "$template_uuid" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]] || return 1
+        template=$(api_read "/api/subscription-templates/$template_uuid") || return 1
+        jq -e --arg uuid "$template_uuid" '
+            .uuid == $uuid and .templateType == "XRAY_JSON" and
+            (.templateJson.remnawave |
+                (.injectHosts | type == "array" and length > 0 and all(.[]; (.selector | type == "object"))) and
+                (.addVirtualHostAsOutbound == null or .addVirtualHostAsOutbound == false))
+        ' <<< "$template" > /dev/null || return 1
+    done < <(jq -c '.[]' <<< "$conflicts")
+    return 0
 }
 
 verify_original_inbound() {
