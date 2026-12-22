@@ -1269,8 +1269,6 @@ _remove_bridge_services() {
     echo -e "${GREEN}${CHECK}${NC} Bridge removed"
     echo -e "${PURPLE}=================${NC}"
     echo
-    echo -e "${CYAN}Refresh client subscriptions to use the restored host addresses.${NC}"
-    echo
 }
 
 remove_bridge() {
