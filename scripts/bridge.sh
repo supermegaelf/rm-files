@@ -1235,8 +1235,6 @@ remove_node() {
     echo -e "${GREEN}${CHECK}${NC} Node removed"
     echo -e "${PURPLE}===============${NC}"
     echo
-    echo -e "${CYAN}Refresh client subscriptions to use the restored host address.${NC}"
-    echo
 }
 
 _remove_bridge_services() {
