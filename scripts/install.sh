@@ -25,7 +25,7 @@ SCRIPT_VERSION="1.0.0"
 PANEL_VERSION="3.4.11"
 NODE_VERSION="3.4.6"
 SUBSCRIPTION_PAGE_VERSION="7.1.8"
-POSTGRES_VERSION="17.11"
+POSTGRES_VERSION="17.12"
 
 #======================
 # VALIDATION FUNCTIONS
@@ -1597,6 +1597,7 @@ services:
     image: postgres:${POSTGRES_VERSION}
     container_name: 'remnawave-db'
     hostname: remnawave-db
+    shm_size: 512mb
     restart: always
     env_file:
       - .env
@@ -1657,7 +1658,7 @@ services:
     container_name: remnawave-redis
     hostname: remnawave-redis
     restart: always
-    command: ['--save', '', '--appendonly', 'no', '--unixsocket', '/var/run/valkey/valkey.sock', '--unixsocketperm', '777']
+    command: ['--save', '', '--appendonly', 'no', '--unixsocket', '/var/run/valkey/valkey.sock', '--unixsocketperm', '777', '--port', '0']
     networks:
       - remnawave-network
     volumes:
