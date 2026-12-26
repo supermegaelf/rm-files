@@ -187,14 +187,15 @@ read_confirmation() {
 }
 
 input_cloudflare_api_key() {
-    echo -ne "${CYAN}Cloudflare Global API Key: ${NC}"
-    read -r CLOUDFLARE_API_KEY || { echo; error "Input ended"; }
-    while [[ -z "$CLOUDFLARE_API_KEY" ]]; do
+    while true; do
+        echo -ne "${CYAN}Cloudflare Global API Key: ${NC}"
+        read -rs CLOUDFLARE_API_KEY || { echo; error "Input ended"; }
+        echo
+        [ -n "$CLOUDFLARE_API_KEY" ] && return 0
+
         echo
         echo -e "${RED}${CROSS}${NC} Cloudflare Global API Key cannot be empty!"
         echo
-        echo -ne "${CYAN}Cloudflare Global API Key: ${NC}"
-        read -r CLOUDFLARE_API_KEY || { echo; error "Input ended"; }
     done
 }
 
