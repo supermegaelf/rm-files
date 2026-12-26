@@ -218,14 +218,15 @@ input_selfsteal_domain() {
 }
 
 input_cloudflare_api_key() {
-    echo -ne "${CYAN}Cloudflare API Key: ${NC}"
-    read CLOUDFLARE_API_KEY
-    while [[ -z "$CLOUDFLARE_API_KEY" ]]; do
+    while true; do
+        echo -ne "${CYAN}Cloudflare API Key: ${NC}"
+        read -rs CLOUDFLARE_API_KEY || { echo; error "Input ended"; }
+        echo
+        [ -n "$CLOUDFLARE_API_KEY" ] && return 0
+
         echo
         echo -e "${RED}${CROSS}${NC} Cloudflare API Key cannot be empty!"
         echo
-        echo -ne "${CYAN}Cloudflare API Key: ${NC}"
-        read CLOUDFLARE_API_KEY
     done
 }
 

@@ -123,13 +123,24 @@ read_input() {
     local variable_name="$1"
     local prompt="$2"
     local prompt_color="${3:-$CYAN}"
+    local hide_input="${4:-false}"
     local input_value
     local LC_ALL=C.UTF-8
+    local read_options=(-r -e)
 
-    printf -v prompt '\001%b\002%s\001%b\002' "$prompt_color" "$prompt" "$NC"
-    if ! IFS= read -r -e -p "$prompt" input_value 2>&1; then
+    if [ "$hide_input" = true ]; then
+        read_options=(-r -s)
+        printf -v prompt '%b%s%b' "$prompt_color" "$prompt" "$NC"
+    else
+        printf -v prompt '\001%b\002%s\001%b\002' "$prompt_color" "$prompt" "$NC"
+    fi
+
+    if ! IFS= read "${read_options[@]}" -p "$prompt" input_value 2>&1; then
         echo
         error "Failed to read input"
+    fi
+    if [ "$hide_input" = true ]; then
+        echo
     fi
 
     input_value="${input_value#"${input_value%%[![:space:]]*}"}"
@@ -880,12 +891,12 @@ input_cloudflare_credentials() {
         read_input CERT_EMAIL "Cloudflare Email: "
     done
     local api_key
-    read_input api_key "Cloudflare API Key: "
+    read_input api_key "Cloudflare API Key: " "$CYAN" true
     while [ -z "$api_key" ]; do
         echo
         echo -e "${RED}${CROSS}${NC} Cloudflare API Key cannot be empty!"
         echo
-        read_input api_key "Cloudflare API Key: "
+        read_input api_key "Cloudflare API Key: " "$CYAN" true
     done
 
     install -d -m 700 "$HOME/.secrets/certbot" &&
