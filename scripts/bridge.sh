@@ -25,6 +25,8 @@ CREDS_FILE="${DIR_BRIDGE}rm-bridge-config.env"
 HAPROXY_CONFIG=/etc/haproxy/haproxy.cfg
 STATE_FILE="${DIR_BRIDGE}bridge.state"
 PENDING_NODES="${NODES_FILE}.pending"
+CDN_BRIDGE_DIR="/usr/local/remnawave_xhttp_ya_cdn_bridge"
+readonly CDN_BRIDGE_STAGING_PATTERN='(backend-vless|name-suffix|ssh-ufw\.owned|(bridge-node|bridge-profile|backend-user|backend-squad)(\.request)?)\.tmp'
 
 #======================
 # VALIDATION FUNCTIONS
@@ -97,6 +99,12 @@ check_os() {
         ubuntu|debian) ;;
         *) error "Unsupported operating system. Use Ubuntu or Debian." ;;
     esac
+}
+
+check_bridge_https_port() {
+    local listeners
+    listeners=$(ss -H -ltn 'sport = :443') || error "Failed to check bridge port 443"
+    [ -z "$listeners" ] || error "Bridge port 443 is already in use"
 }
 
 ensure_dns() {
@@ -432,14 +440,26 @@ save_bridge_state() {
     fi
 }
 
-show_main_menu() {
-    detect_bridge_state
-
+show_bridge_title() {
     echo
     echo -e "${PURPLE}=================${NC}"
     echo -e "${WHITE}REMNAWAVE BRIDGE${NC}"
     echo -e "${PURPLE}=================${NC}"
     echo
+}
+
+show_bridge_type_menu() {
+    show_bridge_title
+    echo -e "${CYAN}Select bridge type:${NC}"
+    echo
+    echo -e "${GREEN}1.${NC} Standard bridge"
+    echo -e "${GREEN}2.${NC} Yandex CDN bridge"
+    echo -e "${YELLOW}3.${NC} Exit"
+    echo
+}
+
+show_main_menu() {
+    show_bridge_title
     echo -e "${CYAN}Please select an option:${NC}"
     echo
     case "$BRIDGE_STATE" in
@@ -449,7 +469,7 @@ show_main_menu() {
             echo -e "${RED}3.${NC} Remove bridge"
             echo -e "${YELLOW}4.${NC} Exit"
             ;;
-        absent|installing)
+        installing)
             echo -e "${GREEN}1.${NC} Setup bridge"
             echo -e "${YELLOW}2.${NC} Exit"
             ;;
@@ -995,10 +1015,32 @@ print_reopen_commands() {
 # MAIN ENTRY FUNCTIONS
 #======================
 
+setup_standard_bridge() {
+    echo
+    echo -e "${PURPLE}=============${NC}"
+    echo -e "${WHITE}Bridge Setup${NC}"
+    echo -e "${PURPLE}=============${NC}"
+    echo
+
+    input_panel_url
+    input_api_token
+    input_node_domain
+    input_node_ip
+    BRIDGE_IP=
+    if command -v curl >/dev/null 2>&1 && [ -s /etc/ssl/certs/ca-certificates.crt ]; then
+        get_bridge_ip
+    fi
+
+    install_bridge
+}
+
 install_bridge() {
     set -e
     detect_bridge_state
     [[ "$BRIDGE_STATE" = absent || "$BRIDGE_STATE" = installing ]] || error "Bridge setup state changed"
+    if [ "$BRIDGE_STATE" = absent ]; then
+        check_bridge_https_port
+    fi
     save_bridge_state installing
 
     echo
@@ -1325,27 +1367,166 @@ remove_bridge() {
     _remove_bridge_services
 }
 
+check_cdn_bridge_state() {
+    local remaining_state=
+    local renewal_hook=/etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-ya-cdn-bridge
+    if [ -e "$renewal_hook" ] || [ -L "$renewal_hook" ]; then
+        remaining_state="$renewal_hook"
+    elif [ -e "$CDN_BRIDGE_DIR" ] || [ -L "$CDN_BRIDGE_DIR" ]; then
+        [ -d "$CDN_BRIDGE_DIR" ] && [ ! -L "$CDN_BRIDGE_DIR" ] || error "Invalid Yandex CDN bridge directory"
+        remaining_state=$(find "$CDN_BRIDGE_DIR" -regextype posix-extended -mindepth 1 ! \( \
+            -type d -path "$CDN_BRIDGE_DIR/nodes" -o \
+            -type f \( -path "$CDN_BRIDGE_DIR/lock" -o -path "$CDN_BRIDGE_DIR/errors.log" -o \
+            -path "$CDN_BRIDGE_DIR/.command-output.??????" -o -path "$CDN_BRIDGE_DIR/.bridge.conf.??????" -o \
+            -regex "$CDN_BRIDGE_DIR/$CDN_BRIDGE_STAGING_PATTERN" -o \
+            \( -path "$CDN_BRIDGE_DIR/bridge.conf" -size 0 \) \) \
+            \) -print -quit) || error "Failed to check Yandex CDN bridge state"
+    fi
+    [ -z "$remaining_state" ] ||
+        error "Yandex CDN bridge state remains. Restore $CDN_BRIDGE_DIR/bridge.conf to manage it"
+}
+
+lock_legacy_cdn_bridge() {
+    local lock_file="$CDN_BRIDGE_DIR/lock"
+    local owner permissions legacy_lock_fd
+
+    [ ! -L "$CDN_BRIDGE_DIR" ] || error "Invalid Yandex CDN bridge directory"
+    mkdir -p -- "$CDN_BRIDGE_DIR" || error "Failed to create Yandex CDN bridge lock directory"
+    read -r owner permissions < <(stat -c '%u %a' -- "$CDN_BRIDGE_DIR") &&
+        [ "$owner" = "$EUID" ] && (( (8#$permissions & 022) == 0 )) ||
+        error "Invalid Yandex CDN bridge directory"
+    [ ! -L "$lock_file" ] && { [ ! -e "$lock_file" ] || [ -f "$lock_file" ]; } ||
+        error "Invalid Yandex CDN bridge lock file"
+
+    exec {legacy_lock_fd}>> "$lock_file" || error "Failed to open Yandex CDN bridge lock file"
+    flock -n "$legacy_lock_fd" || error "Another bridge operation is running"
+    check_cdn_bridge_state
+}
+
+read_local_cdn_bridge() (
+    local launcher_source="${BASH_SOURCE[0]}"
+    local launcher_fd="/proc/$$/fd/255"
+    local script=bridge-xhttp-ya-cdn.sh
+    local launcher_owner directory owner permissions script_fd
+
+    [ -f "$launcher_fd" ] && [ "$launcher_source" -ef "$launcher_fd" ] || return 1
+    launcher_owner=$(stat -Lc '%u' -- "$launcher_fd") || return 1
+    directory=$(dirname -- "$launcher_source") || return 1
+    CDPATH= cd -- "$directory" || return 1
+    read -r owner permissions < <(stat -c '%u %a' -- .) || return 1
+    [ "$owner" = "$launcher_owner" ] && (( (8#$permissions & 022) == 0 )) || return 1
+
+    [ -f "$script" ] && [ ! -L "$script" ] || return 1
+    exec {script_fd}< "$script" || return 1
+    [ -f "/dev/fd/$script_fd" ] || return 1
+    read -r owner permissions < <(stat -Lc '%u %a' -- "/dev/fd/$script_fd") || return 1
+    [ "$owner" = "$launcher_owner" ] && (( (8#$permissions & 022) == 0 )) || return 1
+    cat <&"$script_fd"
+)
+
+run_cdn_bridge() {
+    local lock_fd="$1"
+    local mode="$2"
+    local ref="$3"
+    local launcher_version=1
+    local script_content
+    if [ -n "$ref" ] || ! script_content=$(read_local_cdn_bridge); then
+        local url="https://raw.githubusercontent.com/supermegaelf/rm-files/${ref:-main}/scripts/bridge-xhttp-ya-cdn.sh"
+        script_content=$(curl -q -fsSL --proto '=https' --connect-timeout 10 --max-time 60 "$url") ||
+            error "Failed to download the Yandex CDN bridge script"
+    fi
+
+    grep -Fxq "readonly BRIDGE_LAUNCHER_VERSION=$launcher_version" <<< "$script_content" ||
+        error "Incompatible Yandex CDN bridge script. Use matching scripts or pass --ref with the launcher's Git ref"
+    [[ "$script_content" = *$'\nmain "$@"\nexit 0' ]] && bash -n <<< "$script_content" ||
+        error "Incomplete or invalid Yandex CDN bridge script. Use matching scripts or pass --ref with the launcher's Git ref"
+    exec {lock_fd}>&-
+    exec bash /dev/fd/3 "$mode" "$launcher_version" 3<<< "$script_content" ||
+        error "Failed to start the Yandex CDN bridge script"
+}
+
+select_bridge_type() {
+    local lock_fd="$1"
+    local ref="$2"
+    local choice
+    check_bridge_https_port
+    show_bridge_type_menu
+    read_input choice "Enter your choice: "
+
+    case "$choice" in
+        1)
+            lock_legacy_cdn_bridge
+            log_entry
+            setup_standard_bridge
+            ;;
+        2)
+            run_cdn_bridge "$lock_fd" --setup "$ref"
+            ;;
+        3)
+            echo
+            echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+            echo
+            exit 0
+            ;;
+        *)
+            echo
+            error "Invalid option. Please select an option from the menu."
+            ;;
+    esac
+}
+
 #==================
 # MAIN ENTRY POINT
 #==================
 
 main() {
     check_root
-    check_os
+    local ref=
+    if [ "$#" -ne 0 ]; then
+        [ "$#" -eq 2 ] && [ "$1" = --ref ] || error "Usage: bridge.sh [--ref <git-ref>]"
+        [[ "$2" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/-]*$ && "$2" != *..* && "$2" != *//* && "$2" != */ ]] ||
+            error "Invalid Git ref"
+        ref="$2"
+    fi
+
+    umask 077
     local lock_fd
     exec {lock_fd}> /run/rm-files-bridge.lock || error "Failed to open bridge lock file"
     flock -n "$lock_fd" || error "Another bridge operation is running"
-    umask 077
     exec < /dev/tty || error "No interactive terminal available"
-    log_entry
 
+    if [ -s "$CDN_BRIDGE_DIR/bridge.conf" ] || [ -e "$CDN_BRIDGE_DIR/bridge-removing" ] ||
+        [ -L "$CDN_BRIDGE_DIR/bridge-removing" ]; then
+        if [ -e "$STATE_FILE" ] || [ -e "$NODES_FILE" ] || [ -e "$PENDING_NODES" ]; then
+            error "Both bridge types have saved state on this server"
+        fi
+        run_cdn_bridge "$lock_fd" --manage "$ref"
+    fi
+    check_cdn_bridge_state
+
+    check_os
+    detect_bridge_state
+    if [ "$BRIDGE_STATE" = absent ]; then
+        select_bridge_type "$lock_fd" "$ref"
+        return
+    fi
+
+    log_entry
     show_main_menu
     read_input SETUP_TYPE "Enter your choice: "
 
     if [[ "$BRIDGE_STATE" = installed || "$BRIDGE_STATE" = removing ]]; then
         case $SETUP_TYPE in
-            1) [ "$BRIDGE_STATE" = installed ] || error "Bridge removal is pending"; add_node ;;
-            2) [ "$BRIDGE_STATE" = installed ] || error "Bridge removal is pending"; remove_node ;;
+            1)
+                [ "$BRIDGE_STATE" = installed ] || error "Bridge removal is pending"
+                lock_legacy_cdn_bridge
+                add_node
+                ;;
+            2)
+                [ "$BRIDGE_STATE" = installed ] || error "Bridge removal is pending"
+                lock_legacy_cdn_bridge
+                remove_node
+                ;;
             3)
                 echo
                 echo -e "${YELLOW}${WARNING}${NC} This will restore all node hosts in the panel and remove HAProxy."
@@ -1357,6 +1538,7 @@ main() {
                     echo
                     exit 0
                 fi
+                lock_legacy_cdn_bridge
                 remove_bridge
                 ;;
             4)
@@ -1375,23 +1557,9 @@ main() {
     else
         case $SETUP_TYPE in
             1)
-                [[ "$BRIDGE_STATE" = absent || "$BRIDGE_STATE" = installing ]] || error "Cannot verify ownership of HAProxy"
-                echo
-                echo -e "${PURPLE}=============${NC}"
-                echo -e "${WHITE}Bridge Setup${NC}"
-                echo -e "${PURPLE}=============${NC}"
-                echo
-
-                input_panel_url
-                input_api_token
-                input_node_domain
-                input_node_ip
-                BRIDGE_IP=
-                if command -v curl >/dev/null 2>&1 && [ -s /etc/ssl/certs/ca-certificates.crt ]; then
-                    get_bridge_ip
-                fi
-
-                install_bridge
+                [ "$BRIDGE_STATE" = installing ] || error "Cannot verify ownership of HAProxy"
+                lock_legacy_cdn_bridge
+                setup_standard_bridge
                 ;;
             2)
                 echo
@@ -1409,7 +1577,7 @@ main() {
     fi
 }
 
-main
+main "$@"
 exec 1>&- 2>&-
 wait
 exit 0
