@@ -1257,7 +1257,9 @@ remove_node() {
         fi
     done < "$NODES_FILE"
 
-    echo -e "${YELLOW}${WARNING}${NC} This will restore $selected_node ($selected_ip) for direct access and remove its bridge route."
+    local removal_target="its bridge route"
+    [ "${#node_domains[@]}" -eq 1 ] && removal_target="the bridge"
+    echo -e "${YELLOW}${WARNING}${NC} This will restore $selected_node ($selected_ip) for direct access and remove $removal_target."
     echo
     local confirm
     read_input confirm "Are you sure? (y/n): " "$YELLOW"
@@ -1272,8 +1274,6 @@ remove_node() {
     prepare_host_removal "$selected_node" "$selected_ip" "$selected_bridge"
 
     if [ "${#node_domains[@]}" -eq 1 ]; then
-        echo -e "${YELLOW}${WARNING}${NC} No nodes remaining, removing bridge"
-        echo
         _remove_bridge_services
         return
     fi
