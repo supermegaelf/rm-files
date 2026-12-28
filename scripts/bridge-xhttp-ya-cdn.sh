@@ -19,6 +19,8 @@ readonly WARNING="!"
 readonly INFO="*"
 readonly ARROW="→"
 
+readonly BRIDGE_LAUNCHER_VERSION=1
+readonly BRIDGE_STAGING_PATTERN='(backend-vless|name-suffix|ssh-ufw\.owned|(bridge-node|bridge-profile|backend-user|backend-squad)(\.request)?)\.tmp'
 DIR_BRIDGE="/usr/local/remnawave_xhttp_ya_cdn_bridge"
 CREDS_FILE="$DIR_BRIDGE/bridge.conf"
 BRIDGE_REMOVAL_FILE="$DIR_BRIDGE/bridge-removing"
@@ -67,7 +69,6 @@ error() {
 }
 
 prepare_error_log() {
-    mkdir -p "$DIR_BRIDGE/nodes" 2>/dev/null || error "Failed to create bridge directory"
     COMMAND_LOG=$(mktemp "$DIR_BRIDGE/.command-output.XXXXXX" 2>/dev/null) ||
         error "Failed to create the command log"
     trap 'rm -f -- "$COMMAND_LOG"' EXIT
@@ -289,15 +290,24 @@ configure_bridge_firewall() {
 }
 
 save_credentials() {
-    {
-        printf 'PANEL_DOMAIN=%q\nAPI_TOKEN=%q\n' "$PANEL_DOMAIN" "$API_TOKEN"
-        printf 'PANEL_IP=%q\nBRIDGE_IP=%q\n' "$PANEL_IP" "$BRIDGE_IP"
-    } > "$CREDS_FILE"
+    local candidate
+    candidate=$(mktemp "$DIR_BRIDGE/.bridge.conf.XXXXXX") || return 1
+    if ! printf 'PANEL_DOMAIN=%q\nAPI_TOKEN=%q\nPANEL_IP=%q\nBRIDGE_IP=%q\n' \
+        "$PANEL_DOMAIN" "$API_TOKEN" "$PANEL_IP" "$BRIDGE_IP" > "$candidate" ||
+        ! chmod 600 "$candidate" || ! mv -fT -- "$candidate" "$CREDS_FILE"; then
+        rm -f -- "$candidate"
+        return 1
+    fi
 }
 
 load_credentials() {
-    [ -s "$CREDS_FILE" ] || error "Bridge configuration not found"
-    source "$CREDS_FILE"
+    [ -f "$CREDS_FILE" ] && [ ! -L "$CREDS_FILE" ] && [ -s "$CREDS_FILE" ] ||
+        error "Invalid bridge credentials file. Restore $CREDS_FILE"
+    unset PANEL_DOMAIN API_TOKEN PANEL_IP BRIDGE_IP
+    source "$CREDS_FILE" || error "Failed to read bridge credentials. Restore $CREDS_FILE"
+    validate_domain "${PANEL_DOMAIN:-}" && validate_ip "${PANEL_IP:-}" && validate_ip "${BRIDGE_IP:-}" &&
+        [[ "${API_TOKEN:-}" = *[![:space:]]* && "$API_TOKEN" != *[[:cntrl:]]* ]] ||
+        error "Invalid saved bridge credentials. Restore $CREDS_FILE"
     PANEL_URL="https://$PANEL_DOMAIN"
 }
 
@@ -1919,6 +1929,11 @@ verify_configured_bridge_hosts() {
     fi
 }
 
+remove_staged_bridge_state() {
+    find "$DIR_BRIDGE" -regextype posix-extended -maxdepth 1 -type f \
+        \( -regex "$DIR_BRIDGE/$BRIDGE_STAGING_PATTERN" -o -name '.bridge.conf.??????' \) -delete
+}
+
 remove_bridge_services() {
     local profile hosts file dir conflict
     profile=$(read_panel_object_id /api/config-profiles "$DIR_BRIDGE/bridge-profile") ||
@@ -1971,6 +1986,7 @@ remove_bridge_services() {
         "$DIR_BRIDGE/bridge.ready" "$DIR_BRIDGE"/nginx.{before,next,pending} \
         "$DIR_BRIDGE/renewal.owned" "$DIR_BRIDGE/errors.log" ||
         error "Failed to remove bridge state"
+    remove_staged_bridge_state || error "Failed to remove staged bridge state"
     rm -f -- "$CREDS_FILE" "$BRIDGE_REMOVAL_FILE" || error "Failed to clear the bridge removal state"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
     echo
@@ -2010,6 +2026,38 @@ remove_bridge() {
     remove_bridge_services
 }
 
+find_bridge_state() {
+    local renewal_hook=/etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-ya-cdn-bridge
+    if [ -e "$renewal_hook" ] || [ -L "$renewal_hook" ]; then
+        printf '%s\n' "$renewal_hook"
+        return
+    fi
+    find "$DIR_BRIDGE" -regextype posix-extended -mindepth 1 ! \( \
+        -type d -path "$DIR_BRIDGE/nodes" -o \
+        -type f \( -path "$BRIDGE_REMOVAL_FILE" -o -path "$DIR_BRIDGE/lock" -o \
+        -path "$DIR_BRIDGE/.command-output.??????" -o -path "$DIR_BRIDGE/errors.log" -o \
+        -regex "$DIR_BRIDGE/$BRIDGE_STAGING_PATTERN" -o \
+        -path "$DIR_BRIDGE/.bridge.conf.??????" -o \( -path "$CREDS_FILE" -size 0 \) \) \
+        \) -print -quit
+}
+
+finish_interrupted_bridge_removal() {
+    local remaining_state file
+    remaining_state=$(find_bridge_state) || error "Failed to check bridge removal state"
+    for file in /opt/remnanode/{docker-compose.yml,.env-node} "$BRIDGE_NGINX_CONF" "$BRIDGE_NGINX_CONF.tmp"; do
+        if [ -e "$file" ] || [ -L "$file" ]; then
+            remaining_state="$file"
+            break
+        fi
+    done
+    [ -z "$remaining_state" ] || error "Bridge credentials are missing. Restore $CREDS_FILE before retrying removal"
+    remove_staged_bridge_state || error "Failed to remove staged bridge state"
+    rm -f -- "$BRIDGE_REMOVAL_FILE" || error "Failed to clear the bridge removal state"
+    echo
+    echo -e "${GREEN}${CHECK}${NC} Bridge removal completed"
+    echo
+}
+
 setup_bridge() {
     echo
     echo -e "${PURPLE}=============${NC}"
@@ -2028,7 +2076,18 @@ setup_bridge() {
 main() {
     local mode="${1:-}"
     local standard_dir="/usr/local/remnawave_bridge"
-    local lock_fd
+    local lock_fd remaining_state
+    case "$mode" in
+        --setup|--manage)
+            [ "${2:-}" = "$BRIDGE_LAUNCHER_VERSION" ] || error "Incompatible bridge launcher"
+            ;;
+        '')
+            ;;
+        *)
+            error "Invalid bridge mode"
+            ;;
+    esac
+
     if ! { exec < /dev/tty; } 2>/dev/null; then
         error "Failed to open the terminal for input"
     fi
@@ -2041,8 +2100,28 @@ main() {
         error "A standard bridge has saved state on this server"
     fi
 
+    [ ! -L "$DIR_BRIDGE" ] || error "Invalid bridge directory"
+    mkdir -p "$DIR_BRIDGE/nodes" 2>/dev/null || error "Failed to create bridge directory"
+    exec 9>"$DIR_BRIDGE/lock" || error "Failed to open the bridge lock file"
+    flock -n 9 || error "Another bridge operation is running"
+
+    if [ -L "$CREDS_FILE" ] || { [ -e "$CREDS_FILE" ] && [ ! -f "$CREDS_FILE" ]; }; then
+        error "Invalid bridge credentials file. Restore $CREDS_FILE"
+    fi
+    if [ -L "$BRIDGE_REMOVAL_FILE" ] || { [ -e "$BRIDGE_REMOVAL_FILE" ] && [ ! -f "$BRIDGE_REMOVAL_FILE" ]; }; then
+        error "Invalid bridge removal state"
+    fi
     BRIDGE_CONFIGURED=false
-    [ -s "$CREDS_FILE" ] && BRIDGE_CONFIGURED=true
+    if [ -s "$CREDS_FILE" ]; then
+        BRIDGE_CONFIGURED=true
+    elif [ -f "$BRIDGE_REMOVAL_FILE" ]; then
+        finish_interrupted_bridge_removal
+        return
+    else
+        remaining_state=$(find_bridge_state) || error "Failed to check bridge state"
+        [ -z "$remaining_state" ] || error "Bridge state remains. Restore $CREDS_FILE to manage it"
+    fi
+
     case "$mode" in
         --setup)
             [ "$BRIDGE_CONFIGURED" = false ] || error "The Yandex CDN bridge is already configured"
@@ -2050,16 +2129,9 @@ main() {
         --manage)
             [ "$BRIDGE_CONFIGURED" = true ] || error "Bridge configuration not found"
             ;;
-        '')
-            ;;
-        *)
-            error "Invalid bridge mode"
-            ;;
     esac
 
     prepare_error_log
-    exec 9>"$DIR_BRIDGE/lock" || error "Failed to open the bridge lock file"
-    flock -n 9 || error "Another bridge operation is running"
     restore_bridge_nginx || error "Failed to restore the previous Nginx configuration"
     trap 'finish_bridge_run "$?"' EXIT
     trap 'exit 130' INT
