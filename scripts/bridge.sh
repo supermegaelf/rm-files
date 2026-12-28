@@ -25,6 +25,7 @@ CREDS_FILE="${DIR_BRIDGE}rm-bridge-config.env"
 HAPROXY_CONFIG=/etc/haproxy/haproxy.cfg
 STATE_FILE="${DIR_BRIDGE}bridge.state"
 PENDING_NODES="${NODES_FILE}.pending"
+CDN_BRIDGE_DIR="/usr/local/remnawave_xhttp_ya_cdn_bridge"
 
 #======================
 # VALIDATION FUNCTIONS
@@ -97,6 +98,12 @@ check_os() {
         ubuntu|debian) ;;
         *) error "Unsupported operating system. Use Ubuntu or Debian." ;;
     esac
+}
+
+check_bridge_https_port() {
+    local listeners
+    listeners=$(ss -H -ltn 'sport = :443') || error "Failed to check bridge port 443"
+    [ -z "$listeners" ] || error "Bridge port 443 is already in use"
 }
 
 ensure_dns() {
@@ -432,14 +439,26 @@ save_bridge_state() {
     fi
 }
 
-show_main_menu() {
-    detect_bridge_state
-
+show_bridge_title() {
     echo
     echo -e "${PURPLE}=================${NC}"
     echo -e "${WHITE}REMNAWAVE BRIDGE${NC}"
     echo -e "${PURPLE}=================${NC}"
     echo
+}
+
+show_bridge_type_menu() {
+    show_bridge_title
+    echo -e "${CYAN}Select bridge type:${NC}"
+    echo
+    echo -e "${GREEN}1.${NC} Standard bridge"
+    echo -e "${GREEN}2.${NC} Yandex CDN bridge"
+    echo -e "${YELLOW}3.${NC} Exit"
+    echo
+}
+
+show_main_menu() {
+    show_bridge_title
     echo -e "${CYAN}Please select an option:${NC}"
     echo
     case "$BRIDGE_STATE" in
@@ -449,7 +468,7 @@ show_main_menu() {
             echo -e "${RED}3.${NC} Remove bridge"
             echo -e "${YELLOW}4.${NC} Exit"
             ;;
-        absent|installing)
+        installing)
             echo -e "${GREEN}1.${NC} Setup bridge"
             echo -e "${YELLOW}2.${NC} Exit"
             ;;
@@ -995,10 +1014,32 @@ print_reopen_commands() {
 # MAIN ENTRY FUNCTIONS
 #======================
 
+setup_standard_bridge() {
+    echo
+    echo -e "${PURPLE}=============${NC}"
+    echo -e "${WHITE}Bridge Setup${NC}"
+    echo -e "${PURPLE}=============${NC}"
+    echo
+
+    input_panel_url
+    input_api_token
+    input_node_domain
+    input_node_ip
+    BRIDGE_IP=
+    if command -v curl >/dev/null 2>&1 && [ -s /etc/ssl/certs/ca-certificates.crt ]; then
+        get_bridge_ip
+    fi
+
+    install_bridge
+}
+
 install_bridge() {
     set -e
     detect_bridge_state
     [[ "$BRIDGE_STATE" = absent || "$BRIDGE_STATE" = installing ]] || error "Bridge setup state changed"
+    if [ "$BRIDGE_STATE" = absent ]; then
+        check_bridge_https_port
+    fi
     save_bridge_state installing
 
     echo
@@ -1325,20 +1366,79 @@ remove_bridge() {
     _remove_bridge_services
 }
 
+run_cdn_bridge() {
+    local lock_fd="$1"
+    local mode="$2"
+    local script script_content
+    script="$(dirname -- "${BASH_SOURCE[0]}")/bridge-xhttp-ya-cdn.sh"
+    if [ -f "${BASH_SOURCE[0]}" ] && [ -f "$script" ]; then
+        exec {lock_fd}>&-
+        exec bash "$script" "$mode" || error "Failed to start the Yandex CDN bridge script"
+    fi
+
+    local url="https://raw.githubusercontent.com/supermegaelf/rm-files/main/scripts/bridge-xhttp-ya-cdn.sh"
+    if ! script_content=$(curl -q -fsSL --connect-timeout 10 --max-time 60 "$url") || [ -z "$script_content" ]; then
+        error "Failed to download the Yandex CDN bridge script"
+    fi
+    exec {lock_fd}>&-
+    exec bash /dev/fd/3 "$mode" 3<<< "$script_content" || error "Failed to start the Yandex CDN bridge script"
+}
+
+select_bridge_type() {
+    local lock_fd="$1"
+    local choice
+    check_bridge_https_port
+    show_bridge_type_menu
+    read_input choice "Enter your choice: "
+
+    case "$choice" in
+        1)
+            log_entry
+            setup_standard_bridge
+            ;;
+        2)
+            run_cdn_bridge "$lock_fd" --setup
+            ;;
+        3)
+            echo
+            echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+            echo
+            exit 0
+            ;;
+        *)
+            echo
+            error "Invalid option. Please select an option from the menu."
+            ;;
+    esac
+}
+
 #==================
 # MAIN ENTRY POINT
 #==================
 
 main() {
     check_root
-    check_os
+    umask 077
     local lock_fd
     exec {lock_fd}> /run/rm-files-bridge.lock || error "Failed to open bridge lock file"
     flock -n "$lock_fd" || error "Another bridge operation is running"
-    umask 077
     exec < /dev/tty || error "No interactive terminal available"
-    log_entry
 
+    if [ -s "$CDN_BRIDGE_DIR/bridge.conf" ] || [ -e "$CDN_BRIDGE_DIR/bridge-removing" ]; then
+        if [ -e "$STATE_FILE" ] || [ -e "$NODES_FILE" ] || [ -e "$PENDING_NODES" ]; then
+            error "Both bridge types have saved state on this server"
+        fi
+        run_cdn_bridge "$lock_fd" --manage
+    fi
+
+    check_os
+    detect_bridge_state
+    if [ "$BRIDGE_STATE" = absent ]; then
+        select_bridge_type "$lock_fd"
+        return
+    fi
+
+    log_entry
     show_main_menu
     read_input SETUP_TYPE "Enter your choice: "
 
@@ -1375,23 +1475,8 @@ main() {
     else
         case $SETUP_TYPE in
             1)
-                [[ "$BRIDGE_STATE" = absent || "$BRIDGE_STATE" = installing ]] || error "Cannot verify ownership of HAProxy"
-                echo
-                echo -e "${PURPLE}=============${NC}"
-                echo -e "${WHITE}Bridge Setup${NC}"
-                echo -e "${PURPLE}=============${NC}"
-                echo
-
-                input_panel_url
-                input_api_token
-                input_node_domain
-                input_node_ip
-                BRIDGE_IP=
-                if command -v curl >/dev/null 2>&1 && [ -s /etc/ssl/certs/ca-certificates.crt ]; then
-                    get_bridge_ip
-                fi
-
-                install_bridge
+                [ "$BRIDGE_STATE" = installing ] || error "Cannot verify ownership of HAProxy"
+                setup_standard_bridge
                 ;;
             2)
                 echo

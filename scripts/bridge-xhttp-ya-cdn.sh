@@ -91,9 +91,6 @@ check_bridge_https_port() {
 #=====================
 
 show_main_menu() {
-    BRIDGE_CONFIGURED=false
-    [ -s "$CREDS_FILE" ] && BRIDGE_CONFIGURED=true
-
     echo
     echo -e "${PURPLE}==============================${NC}"
     echo -e "${WHITE}REMNAWAVE XHTTP YA CDN BRIDGE${NC}"
@@ -2013,16 +2010,53 @@ remove_bridge() {
     remove_bridge_services
 }
 
+setup_bridge() {
+    echo
+    echo -e "${PURPLE}=============${NC}"
+    echo -e "${WHITE}Bridge Setup${NC}"
+    echo -e "${PURPLE}=============${NC}"
+    echo
+
+    input_bridge_settings
+    install_bridge
+}
+
 #==================
 # MAIN ENTRY POINT
 #==================
 
 main() {
+    local mode="${1:-}"
+    local standard_dir="/usr/local/remnawave_bridge"
+    local lock_fd
     if ! { exec < /dev/tty; } 2>/dev/null; then
         error "Failed to open the terminal for input"
     fi
     check_root
     umask 077
+    exec {lock_fd}> /run/rm-files-bridge.lock || error "Failed to open bridge lock file"
+    flock -n "$lock_fd" || error "Another bridge operation is running"
+    if [ -e "$standard_dir/bridge.state" ] || [ -e "$standard_dir/nodes.conf" ] ||
+        [ -e "$standard_dir/nodes.conf.pending" ]; then
+        error "A standard bridge has saved state on this server"
+    fi
+
+    BRIDGE_CONFIGURED=false
+    [ -s "$CREDS_FILE" ] && BRIDGE_CONFIGURED=true
+    case "$mode" in
+        --setup)
+            [ "$BRIDGE_CONFIGURED" = false ] || error "The Yandex CDN bridge is already configured"
+            ;;
+        --manage)
+            [ "$BRIDGE_CONFIGURED" = true ] || error "Bridge configuration not found"
+            ;;
+        '')
+            ;;
+        *)
+            error "Invalid bridge mode"
+            ;;
+    esac
+
     prepare_error_log
     exec 9>"$DIR_BRIDGE/lock" || error "Failed to open the bridge lock file"
     flock -n 9 || error "Another bridge operation is running"
@@ -2030,6 +2064,11 @@ main() {
     trap 'finish_bridge_run "$?"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+
+    if [ "$mode" = --setup ]; then
+        setup_bridge
+        return
+    fi
 
     show_main_menu
     read_input SETUP_TYPE "Enter your choice: "
@@ -2071,17 +2110,7 @@ main() {
         esac
     else
         case $SETUP_TYPE in
-            1)
-                echo
-                echo -e "${PURPLE}=============${NC}"
-                echo -e "${WHITE}Bridge Setup${NC}"
-                echo -e "${PURPLE}=============${NC}"
-                echo
-
-                input_bridge_settings
-
-                install_bridge
-                ;;
+            1) setup_bridge ;;
             2)
                 echo
                 echo -e "${YELLOW}${WARNING}${NC} Exiting..."
