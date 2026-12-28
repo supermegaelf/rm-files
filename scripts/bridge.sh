@@ -306,7 +306,7 @@ install_system_packages() {
 
     echo -e "${GRAY}  ${ARROW}${NC} Installing essential packages"
     if ! apt-get install -y --no-upgrade --no-remove ca-certificates curl jq ufw haproxy unattended-upgrades > /dev/null; then
-        error "Failed to install required packages. Retry Setup bridge."
+        error "Failed to install required packages. Select Continue bridge setup to retry."
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring TCP optimizations (BBR)"
@@ -458,7 +458,7 @@ show_main_menu() {
             echo -e "${YELLOW}4.${NC} Exit"
             ;;
         installing)
-            echo -e "${GREEN}1.${NC} Setup bridge"
+            echo -e "${GREEN}1.${NC} Continue bridge setup"
             echo -e "${YELLOW}2.${NC} Exit"
             ;;
         removing)
