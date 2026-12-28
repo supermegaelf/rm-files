@@ -257,7 +257,6 @@ can_enable_ufw() {
 configure_firewall() {
     local status ssh_port
     local ssh_ports
-    UFW_HTTPS_CONFIGURED=false
     echo -e "${GRAY}  ${ARROW}${NC} Checking firewall rules"
     status=$(LC_ALL=C ufw status) || error "Failed to check UFW"
     ssh_ports=$(read_ssh_ports) || ssh_ports=
@@ -295,7 +294,6 @@ configure_firewall() {
     if [[ "$status" = 'Status: inactive'* ]] && ! ufw --force enable > /dev/null 2>&1; then
         error "Failed to enable UFW"
     fi
-    UFW_HTTPS_CONFIGURED=true
 }
 
 install_system_packages() {
@@ -341,19 +339,6 @@ install_system_packages() {
     fi
 
     echo -e "${GREEN}${CHECK}${NC} System packages configured"
-    if [ "$UFW_HTTPS_CONFIGURED" = false ]; then
-        local confirm
-        echo
-        echo -e "${YELLOW}${WARNING}${NC} Action required"
-        echo
-        echo -e "${CYAN}Ensure this bridge accepts incoming TCP connections on port 443.${NC}"
-        echo
-        read_input confirm "Is the bridge firewall configured? (y/n): " "$YELLOW"
-        if [[ "$confirm" != y && "$confirm" != Y ]]; then
-            echo
-            error "Bridge firewall verification pending. Retry Setup bridge."
-        fi
-    fi
 }
 
 #=====================
