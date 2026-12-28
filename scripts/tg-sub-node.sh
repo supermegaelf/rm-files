@@ -127,6 +127,11 @@ log_entry() {
     touch "$LOGFILE"
     chmod 600 "$LOGFILE"
     exec > >(tee -a "$LOGFILE") 2>&1
+    LOG_TEE_PID=$!
+    trap '
+        exec 1>&- 2>&-
+        wait "$LOG_TEE_PID" || true
+    ' EXIT
 }
 
 add_cron_rule() {

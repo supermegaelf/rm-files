@@ -87,6 +87,11 @@ log_entry() {
     [ ! -L "$LOGFILE" ] || error "Invalid log file"
     touch "$LOGFILE" && chmod 600 "$LOGFILE" || error "Failed to open $LOGFILE"
     exec > >(tee -a "$LOGFILE") 2>&1
+    LOG_TEE_PID=$!
+    trap '
+        exec 1>&- 2>&-
+        wait "$LOG_TEE_PID" || true
+    ' EXIT
 }
 
 check_root() {
@@ -3623,6 +3628,4 @@ main() {
 }
 
 main "$@"
-exec 1>&- 2>&-
-wait
 exit 0
