@@ -26,6 +26,9 @@ HAPROXY_CONFIG=/etc/haproxy/haproxy.cfg
 STATE_FILE="${DIR_BRIDGE}bridge.state"
 PENDING_NODES="${NODES_FILE}.pending"
 FULL_BRIDGE_REMOVAL_FILE="${DIR_BRIDGE}bridge-removing-all"
+CDN_RELAY_HTTPS_RULE_FILE="${DIR_BRIDGE}cdn-relay-https.owned"
+CDN_RELAY_PHASE_DIR="${DIR_BRIDGE}cdn-relay-phases"
+readonly CDN_RELAY_HTTPS_RULE_COMMENT="Remnawave TCP Bridge"
 CDN_BRIDGE_DIR="/usr/local/remnawave_xhttp_ya_cdn_bridge"
 CDN_BRIDGE_CONFIG="$CDN_BRIDGE_DIR/bridge.conf"
 CDN_BRIDGE_REMOVAL_FILE="$CDN_BRIDGE_DIR/bridge-removing"
@@ -68,10 +71,20 @@ validate_nodes() {
     [ -f "$file" ] && [ ! -L "$file" ] || return 1
     [ -s "$file" ] || { is_shared_cdn_frontend; return; }
     while IFS=: read -r domain node_ip bridge_ip original_host || [ -n "$domain$node_ip$bridge_ip$original_host" ]; do
+        if [[ "$domain" = @* ]]; then
+            [[ "$domain" = @cdn.* && -z "$original_host" ]] || return 1
+            domain=${domain#@}
+        fi
         validate_domain "$domain" && validate_ip "$node_ip" && validate_ip "$bridge_ip" || return 1
         [ "$node_ip" != "$bridge_ip" ] && [ -z "${domains[${domain,,}]}" ] || return 1
         domains[${domain,,}]=1
     done < "$file"
+}
+
+has_bridge_nodes() {
+    local type="$1"
+    [ -s "$NODES_FILE" ] &&
+        awk -F: -v type="$type" '($1 ~ /^@cdn\./ ? "cdn" : "standard") == type { found=1 } END { exit !found }' "$NODES_FILE"
 }
 
 #========================
@@ -264,8 +277,9 @@ can_enable_ufw() {
 }
 
 configure_firewall() {
+    local cdn_relay="${1:-false}"
     local status ssh_port
-    local ssh_ports
+    local ssh_ports rules
     echo -e "${GRAY}  ${ARROW}${NC} Checking firewall rules"
     status=$(LC_ALL=C ufw status) || error "Failed to check UFW"
     ssh_ports=$(read_ssh_ports) || ssh_ports=
@@ -277,6 +291,10 @@ configure_firewall() {
             fi
             ;;
         'Status: inactive'*)
+            if [ "$cdn_relay" = true ]; then
+                echo -e "${GRAY}  ${ARROW}${NC} UFW is inactive, skipping the HTTPS rule"
+                return 0
+            fi
             if ! can_configure_ufw "$ssh_ports"; then
                 echo -e "${YELLOW}  ${WARNING}${NC} Existing UFW rules or settings require review. UFW remains inactive."
                 return 0
@@ -296,21 +314,49 @@ configure_firewall() {
             ;;
     esac
 
-    echo -e "${GRAY}  ${ARROW}${NC} Allowing inbound IPv4 HTTPS"
-    if ! ufw allow 443/tcp comment 'HTTPS' > /dev/null 2>&1; then
-        error "Failed to allow HTTPS in UFW"
+    rules=$(LC_ALL=C ufw show added) || error "Failed to read UFW rules"
+    if grep -Eq '^ufw allow 443/tcp([[:space:]]|$)' <<< "$rules"; then
+        echo -e "${GRAY}  ${ARROW}${NC} HTTPS rule already present"
+    else
+        touch "$CDN_RELAY_HTTPS_RULE_FILE" || error "Failed to record HTTPS firewall rule ownership"
+        echo -e "${GRAY}  ${ARROW}${NC} Allowing inbound IPv4 HTTPS"
+        if ! ufw allow 443/tcp comment "$CDN_RELAY_HTTPS_RULE_COMMENT" > /dev/null 2>&1; then
+            error "Failed to allow HTTPS in UFW"
+        fi
     fi
+
     if [[ "$status" = 'Status: inactive'* ]] && ! ufw --force enable > /dev/null 2>&1; then
         error "Failed to enable UFW"
     fi
 }
 
 install_system_packages() {
+    local origin_sni="${1:-}"
+    local cdn_relay=false needs_curl=false
     echo -e "${CYAN}${INFO}${NC} Installing system packages..."
+
+    if [ -n "$origin_sni" ]; then
+        cdn_relay=true
+        if command -v curl >/dev/null 2>&1 && [ -s /etc/ssl/certs/ca-certificates.crt ]; then
+            check_cdn_relay_exit_path "$origin_sni"
+        else
+            needs_curl=true
+        fi
+    fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Updating package lists"
     if ! apt-get update -y > /dev/null 2>&1; then
         error "Failed to update package list"
+    fi
+
+    if [ "$needs_curl" = true ]; then
+        echo -e "${GRAY}  ${ARROW}${NC} Installing HTTPS check dependencies"
+        apt-get install -y --no-upgrade --no-remove ca-certificates curl > /dev/null ||
+            error "Failed to install HTTPS check dependencies"
+        check_cdn_relay_exit_path "$origin_sni"
+    fi
+    if [ "$cdn_relay" = true ]; then
+        save_bridge_state installing-cdn
     fi
 
     echo -e "${GRAY}  ${ARROW}${NC} Installing essential packages"
@@ -334,7 +380,7 @@ install_system_packages() {
     sysctl -p >/dev/null || error "Failed to apply TCP optimizations"
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring UFW firewall"
-    configure_firewall
+    configure_firewall "$cdn_relay"
 
     echo -e "${GRAY}  ${ARROW}${NC} Configuring automatic security updates"
     if ! grep -Fxq 'Unattended-Upgrade::Mail "root";' /etc/apt/apt.conf.d/50unattended-upgrades; then
@@ -393,7 +439,7 @@ detect_bridge_state() {
     BRIDGE_STATE=foreign
     if [ -e "$STATE_FILE" ]; then
         read -r state < "$STATE_FILE" || error "Failed to read bridge setup state"
-        [[ "$state" = installing || "$state" = removing ]] || error "Invalid bridge setup state"
+        [[ "$state" = installing || "$state" = installing-cdn || "$state" = removing ]] || error "Invalid bridge setup state"
     fi
     unit=$(systemctl show --all -p LoadState -p FragmentPath -p DropInPaths -p NeedDaemonReload haproxy) ||
         error "Failed to check HAProxy service"
@@ -408,16 +454,16 @@ detect_bridge_state() {
     fi
     if [ -f "$HAPROXY_CONFIG" ] &&
         { is_bridge_configuration "$NODES_FILE" || is_bridge_configuration "$PENDING_NODES"; }; then
-        if [ "$state" = removing ]; then
-            BRIDGE_STATE=removing
+        if [ "$state" = removing ] || { [ "$state" = installing-cdn ] && [ ! -e "$NODES_FILE" ]; }; then
+            BRIDGE_STATE="$state"
         elif [ "$package" = installed ]; then
             BRIDGE_STATE=installed
         fi
         return 0
     fi
-    if [ "$state" = installing ] && [ ! -e "$NODES_FILE" ] &&
+    if [[ "$state" = installing || "$state" = installing-cdn || "$state" = removing ]] && [ ! -e "$NODES_FILE" ] &&
         { [ ! -e "$HAPROXY_CONFIG" ] || is_packaged_conffile haproxy "$HAPROXY_CONFIG"; }; then
-        BRIDGE_STATE=installing
+        BRIDGE_STATE="$state"
         return 0
     fi
     if [ ! -e "$HAPROXY_CONFIG" ] && ! command -v haproxy >/dev/null 2>&1 &&
@@ -469,6 +515,11 @@ show_main_menu() {
         installing)
             echo -e "${GREEN}1.${NC} Continue bridge setup"
             echo -e "${YELLOW}2.${NC} Exit"
+            ;;
+        installing-cdn)
+            echo -e "${GREEN}1.${NC} Continue bridge setup"
+            echo -e "${RED}2.${NC} Remove incomplete bridge"
+            echo -e "${YELLOW}3.${NC} Exit"
             ;;
         removing)
             echo -e "${RED}3.${NC} Resume bridge removal"
@@ -804,6 +855,7 @@ verify_restored_hosts() {
     echo -e "${GRAY}  ${ARROW}${NC} Fetching hosts"
     fetch_panel_hosts
     while IFS=: read -r domain node_ip bridge_ip _ || [ -n "$domain" ]; do
+        [[ "$domain" != @cdn.* ]] || continue
         if [ -n "$selected_domain" ] && [ "$domain" != "$selected_domain" ]; then
             continue
         fi
@@ -829,7 +881,7 @@ generate_haproxy_config() {
     local nodes_file="$1"
     local legacy="${2:-false}"
     local shared="${3:-false}"
-    local node_domain node_ip bridge_ip original_host backend_name
+    local node_domain node_ip backend_name
     cat <<'EOF' || return 1
 global
     log /dev/log local0
@@ -849,7 +901,8 @@ frontend main_front
     tcp-request content accept if { req_ssl_hello_type 1 }
 EOF
 
-    while IFS=: read -r node_domain node_ip bridge_ip original_host || [ -n "$node_domain" ]; do
+    while IFS=: read -r node_domain _ || [ -n "$node_domain" ]; do
+        node_domain=${node_domain#@}
         backend_name="$node_domain"
         if [ "$legacy" = true ]; then
             backend_name=$(echo "$node_domain" | sed 's/[.-]/_/g')
@@ -860,12 +913,16 @@ EOF
         echo "    default_backend yandex_cdn_backend" || return 1
     fi
 
-    while IFS=: read -r node_domain node_ip bridge_ip original_host || [ -n "$node_domain" ]; do
-        backend_name="$node_domain"
+    while IFS=: read -r node_domain node_ip _ || [ -n "$node_domain" ]; do
+        backend_name="${node_domain#@}"
         if [ "$legacy" = true ]; then
-            backend_name=$(echo "$node_domain" | sed 's/[.-]/_/g')
+            backend_name=$(echo "$backend_name" | sed 's/[.-]/_/g')
         fi
-        printf '\nbackend %s_backend\n    server node %s:443\n' "$backend_name" "$node_ip" || return 1
+        printf '\nbackend %s_backend\n' "$backend_name" || return 1
+        if [[ "$node_domain" = @cdn.* ]]; then
+            echo '    timeout tunnel 1h' || return 1
+        fi
+        printf '    server node %s:443\n' "$node_ip" || return 1
     done < "$nodes_file"
 
     if [ "$shared" = true ]; then
@@ -916,7 +973,7 @@ publish_nodes() {
     fi
     validate_nodes "$records_file" || error "Invalid node configuration"
     detect_bridge_state
-    [[ "$BRIDGE_STATE" = installed || "$BRIDGE_STATE" = installing ]] ||
+    [[ "$BRIDGE_STATE" = installed || "$BRIDGE_STATE" = installing || "$BRIDGE_STATE" = installing-cdn ]] ||
         error "Cannot verify ownership of HAProxy configuration"
 
     if [ "$setup" = true ]; then
@@ -963,11 +1020,19 @@ publish_nodes() {
 
 recover_pending_nodes() {
     if [ -e "$PENDING_NODES" ]; then
-        local domain node_ip bridge_ip
+        local domain
         local removed_domains=()
         if [ -f "$NODES_FILE" ]; then
-            while IFS=: read -r domain node_ip bridge_ip _ || [ -n "$domain" ]; do
+            while IFS=: read -r domain _ || [ -n "$domain" ]; do
                 if ! awk -F: -v domain="$domain" '$1 == domain { found = 1 } END { exit !found }' "$PENDING_NODES"; then
+                    if [[ "$domain" = @cdn.* ]]; then
+                        echo -e "${CYAN}${INFO}${NC} Restoring routes after interrupted Yandex CDN removal..."
+                        publish_nodes false "$NODES_FILE"
+                        rm -f -- "$PENDING_NODES" || error "Failed to clear the pending Yandex CDN removal"
+                        echo -e "${GREEN}${CHECK}${NC} Routes restored. Select Remove node to retry the Yandex CDN removal."
+                        echo
+                        return 0
+                    fi
                     removed_domains+=("$domain")
                 fi
             done < "$NODES_FILE" || error "Failed to read node records"
@@ -1135,8 +1200,18 @@ add_node() {
         error "The SNI $NODE_DOMAIN is already used by the Yandex CDN bridge"
     fi
 
-    local domain node_ip bridge_ip existing=false
+    local domain node_ip bridge_ip existing=false conflicting_sni=
     while IFS=: read -r domain node_ip bridge_ip _ || [ -n "$domain" ]; do
+        if [[ "$domain" = @cdn.* ]]; then
+            if [ "${domain,,}" = "@${NODE_DOMAIN,,}" ]; then
+                echo
+                error "The SNI $NODE_DOMAIN is already used by a Yandex CDN node"
+            fi
+            if [ "$node_ip" = "$NODE_IP" ]; then
+                conflicting_sni=${domain#@}
+            fi
+            continue
+        fi
         if [ "${domain,,}" = "${NODE_DOMAIN,,}" ]; then
             if [ "$domain:$node_ip:$bridge_ip" != "$NODE_DOMAIN:$NODE_IP:$BRIDGE_IP" ]; then
                 error "Node domain $NODE_DOMAIN is already configured with different addresses"
@@ -1146,6 +1221,10 @@ add_node() {
             error "Node IP $NODE_IP is already configured for $domain"
         fi
     done < "$NODES_FILE"
+    if [[ "$existing" = false && -n "$conflicting_sni" ]]; then
+        echo
+        error "Node IP $NODE_IP is already configured for $conflicting_sni"
+    fi
 
     echo
     echo -e "${GREEN}Configuring bridge${NC}"
@@ -1257,15 +1336,16 @@ remove_node() {
     echo
 
     recover_pending_nodes
-    [ -s "$NODES_FILE" ] || return 0
+    has_bridge_nodes standard || error "No Standard nodes configured"
     load_credentials
 
     echo -e "${CYAN}Configured nodes:${NC}"
     echo
     local i=1
     local node_domains=()
-    local domain node_ip bridge_ip original_host
-    while IFS=: read -r domain node_ip bridge_ip original_host || [ -n "$domain" ]; do
+    local domain node_ip bridge_ip
+    while IFS=: read -r domain node_ip bridge_ip _ || [ -n "$domain" ]; do
+        [[ "$domain" != @cdn.* ]] || continue
         echo -e "${WHITE}${i}.${NC} ${domain} ${ARROW} ${node_ip} ${GRAY}(bridge IP: ${bridge_ip})${NC}"
         node_domains+=("$domain")
         i=$((i + 1))
@@ -1280,21 +1360,22 @@ remove_node() {
     fi
     local selected_node="${node_domains[$((selection - 1))]}"
     local selected_ip selected_bridge
-    while IFS=: read -r domain node_ip bridge_ip original_host || [ -n "$domain" ]; do
+    while IFS=: read -r domain node_ip bridge_ip _ || [ -n "$domain" ]; do
         if [ "$domain" = "$selected_node" ]; then
             selected_ip="$node_ip"
             selected_bridge="$bridge_ip"
         fi
     done < "$NODES_FILE"
-    while IFS=: read -r domain node_ip bridge_ip original_host || [ -n "$domain" ]; do
-        if [ "$domain" != "$selected_node" ] && [ "$node_ip" = "$selected_ip" ]; then
+    while IFS=: read -r domain node_ip bridge_ip _ || [ -n "$domain" ]; do
+        if [[ "$domain" != @cdn.* && "$domain" != "$selected_node" && "$node_ip" = "$selected_ip" ]]; then
             error "Another route uses the same node IP. Remove the bridge to restore both hosts safely."
         fi
     done < "$NODES_FILE"
 
-    local removal_target="its bridge route"
-    if [ "${#node_domains[@]}" -eq 1 ] && ! is_shared_cdn_frontend; then
+    local removal_target="its bridge route" remove_services=false
+    if [ "${#node_domains[@]}" -eq 1 ] && ! is_shared_cdn_frontend && ! has_bridge_nodes cdn; then
         removal_target="the bridge"
+        remove_services=true
     fi
     echo -e "${YELLOW}${WARNING}${NC} This will restore $selected_node ($selected_ip) for direct access and remove $removal_target."
     echo
@@ -1310,7 +1391,7 @@ remove_node() {
     echo -e "${CYAN}${INFO}${NC} Preparing node removal..."
     prepare_host_removal "$selected_node" "$selected_ip" "$selected_bridge"
 
-    if [ "${#node_domains[@]}" -eq 1 ] && ! is_shared_cdn_frontend; then
+    if [ "$remove_services" = true ]; then
         _remove_bridge_services
         return
     fi
@@ -1333,8 +1414,9 @@ remove_node() {
 _remove_bridge_services() {
     local show_completion="${1:-true}"
     detect_bridge_state
-    [[ "$BRIDGE_STATE" = installed || "$BRIDGE_STATE" = removing ]] || error "Cannot verify ownership of HAProxy"
-    if [ -s "$NODES_FILE" ]; then
+    [[ "$BRIDGE_STATE" = installed || "$BRIDGE_STATE" = removing || "$BRIDGE_STATE" = installing-cdn ]] ||
+        error "Cannot verify ownership of HAProxy"
+    if has_bridge_nodes standard; then
         verify_restored_hosts
     fi
     save_bridge_state removing
@@ -1358,6 +1440,12 @@ _remove_bridge_services() {
 
     echo
     echo -e "${CYAN}${INFO}${NC} Cleaning up files..."
+    if [ -f "$CDN_RELAY_HTTPS_RULE_FILE" ]; then
+        echo -e "${GRAY}  ${ARROW}${NC} Removing the bridge HTTPS firewall rule"
+        remove_owned_ufw_rule "$CDN_RELAY_HTTPS_RULE_FILE" \
+            "$CDN_RELAY_HTTPS_RULE_COMMENT" allow 443/tcp ||
+            error "Failed to remove the bridge HTTPS firewall rule"
+    fi
     echo -e "${GRAY}  ${ARROW}${NC} Removing ${DIR_BRIDGE}"
     rm -rf -- "$DIR_BRIDGE" || error "Failed to remove bridge files"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
@@ -1380,16 +1468,22 @@ remove_bridge() {
     else
         recover_pending_nodes
     fi
-    load_credentials
+    if has_bridge_nodes standard; then
+        load_credentials
+    fi
 
     echo -e "${GREEN}Restoring hosts${NC}"
     echo -e "${GREEN}===============${NC}"
     echo
 
-    local node_domain node_ip bridge_ip original_host
-    while IFS=: read -r -u 3 node_domain node_ip bridge_ip original_host || [ -n "$node_domain" ]; do
-        echo -e "${CYAN}${INFO}${NC} Preparing host restoration..."
-        prepare_host_removal "$node_domain" "$node_ip" "$bridge_ip"
+    local node_domain node_ip bridge_ip
+    while IFS=: read -r -u 3 node_domain node_ip bridge_ip _ || [ -n "$node_domain" ]; do
+        if [[ "$node_domain" = @cdn.* ]]; then
+            confirm_cdn_relay_removal "${node_domain#@}" "$node_ip" || return 0
+        else
+            echo -e "${CYAN}${INFO}${NC} Preparing host restoration..."
+            prepare_host_removal "$node_domain" "$node_ip" "$bridge_ip"
+        fi
     done 3< "$NODES_FILE" || error "Failed to read node records"
 
     _remove_bridge_services
@@ -1441,9 +1535,9 @@ select_bridge_type() {
             setup_standard_bridge
             ;;
         2)
-            lock_cdn_bridge
-            run_cdn_bridge setup
-            exit $?
+            lock_standard_bridge
+            log_entry
+            setup_cdn_relay true
             ;;
         3)
             echo
@@ -1508,16 +1602,6 @@ prepare_error_log() {
     exec 2>"$COMMAND_LOG"
 }
 
-check_cdn_bridge_https_port() {
-    local shared="${1:-false}"
-    local listeners port=443
-    if [ "$shared" = true ] || is_shared_cdn_frontend; then
-        port="$CDN_LOCAL_HTTPS_PORT"
-    fi
-    listeners=$(ss -H -ltn "sport = :$port") || cdn_error "Failed to check bridge port $port"
-    [ -z "$listeners" ] || cdn_error "Bridge port $port is already in use"
-}
-
 #==================
 # CDN MENU FUNCTIONS
 #==================
@@ -1531,7 +1615,6 @@ show_cdn_menu() {
     echo -e "${CYAN}Please select an option:${NC}"
     echo
     if [ ! -f "$CDN_BRIDGE_REMOVAL_FILE" ]; then
-        echo -e "${GREEN}1.${NC} Add node"
         echo -e "${RED}2.${NC} Remove node"
     fi
     echo -e "${RED}3.${NC} Remove bridge"
@@ -1547,24 +1630,13 @@ read_cdn_input() {
     local variable_name="$1"
     local prompt="$2"
     local prompt_color="${3:-$CYAN}"
-    local hide_input="${4:-false}"
     local input_value
     local LC_ALL=C.UTF-8
-    local read_options=(-r -e)
 
-    if [ "$hide_input" = true ]; then
-        read_options=(-r -s)
-        printf -v prompt '%b%s%b' "$prompt_color" "$prompt" "$NC"
-    else
-        printf -v prompt '\001%b\002%s\001%b\002' "$prompt_color" "$prompt" "$NC"
-    fi
-
-    if ! IFS= read "${read_options[@]}" -p "$prompt" input_value 2>&1; then
+    printf -v prompt '\001%b\002%s\001%b\002' "$prompt_color" "$prompt" "$NC"
+    if ! IFS= read -r -e -p "$prompt" input_value 2>&1; then
         echo
         cdn_error "Failed to read input"
-    fi
-    if [ "$hide_input" = true ]; then
-        echo
     fi
 
     input_value="${input_value#"${input_value%%[![:space:]]*}"}"
@@ -1572,159 +1644,6 @@ read_cdn_input() {
     printf -v "$variable_name" '%s' "$input_value"
 }
 
-input_cdn_panel_url() {
-    read_cdn_input PANEL_DOMAIN "Panel domain (e.g., example.com): "
-    while [[ -z "$PANEL_DOMAIN" ]] || ! validate_cdn_domain "$PANEL_DOMAIN"; do
-        echo
-        echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
-        echo
-        read_cdn_input PANEL_DOMAIN "Panel domain: "
-    done
-    PANEL_URL="https://${PANEL_DOMAIN}"
-}
-
-input_cdn_api_token() {
-    read_cdn_input API_TOKEN "API token (e.g., eyJhbGciOi...): " "$CYAN" true
-    while [[ -z "$API_TOKEN" ]]; do
-        echo
-        echo -e "${RED}${CROSS}${NC} API token cannot be empty!"
-        echo
-        read_cdn_input API_TOKEN "API token (e.g., eyJhbGciOi...): " "$CYAN" true
-    done
-}
-
-input_cdn_node_domain() {
-    read_cdn_input NODE_DOMAIN "Node self-steal domain (e.g., example.com): "
-    while [[ -z "$NODE_DOMAIN" ]] || ! validate_cdn_domain "$NODE_DOMAIN"; do
-        echo
-        echo -e "${RED}${CROSS}${NC} Invalid domain! Please enter a valid domain."
-        echo
-        read_cdn_input NODE_DOMAIN "Node selfsteal domain: "
-    done
-    NODE_DOMAIN="${NODE_DOMAIN,,}"
-}
-
-get_cdn_bridge_ip() {
-    if ! BRIDGE_IP=$(curl -4 -fsS --connect-timeout 5 --max-time 10 https://api.ipify.org) ||
-        ! validate_cdn_ip "$BRIDGE_IP"; then
-        cdn_error "Failed to detect bridge server IP"
-    fi
-    echo -e "${CYAN}Bridge IP: ${WHITE}${BRIDGE_IP}${NC}"
-}
-
-input_cdn_node_ip() {
-    read_cdn_input NODE_IP "Node IP address: "
-    while [[ -z "$NODE_IP" ]] || ! validate_cdn_ip "$NODE_IP"; do
-        echo
-        echo -e "${RED}${CROSS}${NC} Invalid IP! Please enter a valid IPv4 address (e.g., 1.2.3.4)."
-        echo
-        read_cdn_input NODE_IP "Node IP address: "
-    done
-}
-
-
-install_cdn_packages() {
-    echo -e "${CYAN}${INFO}${NC} Installing system packages..."
-    echo -e "${GRAY}  ${ARROW}${NC} Updating package lists"
-    apt-get update -y >&2 || cdn_error "Failed to update package list"
-    echo -e "${GRAY}  ${ARROW}${NC} Installing essential packages"
-    apt-get install -y ca-certificates curl jq ufw certbot python3-certbot-dns-cloudflare \
-        >&2 || cdn_error "Failed to install required packages"
-    if ! command -v docker > /dev/null 2>&1; then
-        local distro codename
-        distro=$(. /etc/os-release && printf '%s' "$ID")
-        codename=$(. /etc/os-release && printf '%s' "$VERSION_CODENAME")
-        [[ "$distro" = ubuntu || "$distro" = debian ]] || cdn_error "Unsupported Linux distribution"
-        install -m 755 -d /etc/apt/keyrings &&
-            curl -fsSL "https://download.docker.com/linux/$distro/gpg" -o /etc/apt/keyrings/docker.asc &&
-            chmod a+r /etc/apt/keyrings/docker.asc &&
-            printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
-                "$(dpkg --print-architecture)" "$distro" "$codename" > /etc/apt/sources.list.d/docker.list &&
-            apt-get update >&2 &&
-            apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin >&2 ||
-            cdn_error "Failed to install Docker"
-    fi
-    systemctl enable --now docker >&2 && docker compose version >&2 ||
-        cdn_error "Docker Compose is not available"
-    echo -e "${GRAY}  ${ARROW}${NC} Configuring UFW firewall"
-    configure_bridge_firewall
-    echo -e "${GREEN}${CHECK}${NC} System packages configured"
-}
-
-read_cdn_ssh_ports() {
-    local ssh_port config
-    read -r _ _ _ ssh_port <<< "${SSH_CONNECTION:-}"
-    if [ -z "$ssh_port" ]; then
-        read -r _ _ ssh_port <<< "${SSH_CLIENT:-}"
-    fi
-    if [ -n "$ssh_port" ]; then
-        [[ "$ssh_port" =~ ^[0-9]+$ ]] || return 1
-        printf '%s\n' "$ssh_port"
-        return 0
-    fi
-
-    config=$(sshd -T) || return 1
-    awk '
-        $1 == "listenaddress" && $2 ~ /:[0-9]+$/ {
-            sub(/^.*:/, "", $2)
-            listeners[$2] = 1
-            has_listeners = 1
-        }
-        $1 == "port" && $2 ~ /^[0-9]+$/ { ports[$2] = 1 }
-        END {
-            if (has_listeners) {
-                for (port in listeners) print port
-            } else {
-                for (port in ports) print port
-            }
-        }
-    ' <<< "$config"
-}
-
-configure_bridge_firewall() {
-    local status rules panel_rule
-    status=$(LC_ALL=C ufw status) || cdn_error "Failed to check UFW"
-    rules=$(LC_ALL=C ufw show added) || cdn_error "Failed to read UFW rules"
-    if ! is_shared_cdn_frontend && ! grep -Eq '^ufw allow 443/tcp([[:space:]]|$)' <<< "$rules"; then
-        touch "$CDN_BRIDGE_DIR/https-ufw.owned" && ufw allow 443/tcp comment 'HTTPS' >&2 ||
-            cdn_error "Failed to allow the bridge HTTPS port"
-    fi
-    panel_rule="ufw allow from $PANEL_IP to any port 2222 proto tcp"
-    if ! awk -v rule="$panel_rule" '$0 == rule || index($0, rule " comment ") == 1 { found=1 } END { exit !found }' <<< "$rules"; then
-        touch "$CDN_BRIDGE_DIR/panel-ufw.owned" &&
-            ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Bridge XHTTP YA CDN panel' >&2 ||
-            cdn_error "Failed to allow the panel IP"
-    fi
-    if ! is_shared_cdn_frontend && [[ "$status" != 'Status: active'* ]]; then
-        local ssh_ports ssh_port owned_ports
-        ssh_ports=$(read_cdn_ssh_ports) && [ -n "$ssh_ports" ] || cdn_error "Could not determine the SSH ports for UFW"
-        owned_ports=$(read_state "$CDN_BRIDGE_DIR/ssh-ufw.owned") || cdn_error "Failed to read the bridge SSH firewall state"
-        while IFS= read -r ssh_port; do
-            if grep -Eq "^ufw allow $ssh_port/tcp([[:space:]]|$)" <<< "$rules"; then
-                continue
-            fi
-            if ! grep -Fxq "$ssh_port" <<< "$owned_ports"; then
-                [ -z "$owned_ports" ] || owned_ports+=$'\n'
-                owned_ports+="$ssh_port"
-                state_file "$CDN_BRIDGE_DIR/ssh-ufw.owned" "$owned_ports" || cdn_error "Failed to save the bridge SSH firewall state"
-            fi
-            ufw allow "$ssh_port/tcp" comment 'Bridge XHTTP YA CDN SSH' >&2 ||
-                cdn_error "Failed to allow SSH before enabling UFW"
-        done <<< "$ssh_ports"
-        touch "$CDN_BRIDGE_DIR/ufw.was-inactive" && ufw --force enable >&2 || cdn_error "Failed to enable UFW"
-    fi
-}
-
-save_cdn_credentials() {
-    local candidate
-    candidate=$(mktemp "$CDN_BRIDGE_DIR/.bridge.conf.XXXXXX") || return 1
-    if ! printf 'PANEL_DOMAIN=%q\nAPI_TOKEN=%q\nPANEL_IP=%q\nBRIDGE_IP=%q\n' \
-        "$PANEL_DOMAIN" "$API_TOKEN" "$PANEL_IP" "$BRIDGE_IP" > "$candidate" ||
-        ! chmod 600 "$candidate" || ! mv -fT -- "$candidate" "$CDN_BRIDGE_CONFIG"; then
-        rm -f -- "$candidate"
-        return 1
-    fi
-}
 
 load_cdn_credentials() {
     [ -f "$CDN_BRIDGE_CONFIG" ] && [ ! -L "$CDN_BRIDGE_CONFIG" ] && [ -s "$CDN_BRIDGE_CONFIG" ] ||
@@ -1737,65 +1656,14 @@ load_cdn_credentials() {
     PANEL_URL="https://$PANEL_DOMAIN"
 }
 
-check_exit_setup_state() {
-    local dir="$CDN_BRIDGE_DIR/nodes/$NODE_DOMAIN"
-
-    [ "$NODE_IP" != "$BRIDGE_IP" ] || cdn_error "The bridge and exit must have different IP addresses"
-    if [ -f "$NODES_FILE" ] &&
-        awk -F: -v domain="cdn.$NODE_DOMAIN" 'tolower($1) == tolower(domain) { found = 1 } END { exit !found }' "$NODES_FILE"; then
-        echo
-        cdn_error "The SNI cdn.$NODE_DOMAIN is already used by a Standard node"
-    fi
-    [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ] && [ ! -f "$dir/removal-pending" ] ||
-        cdn_error "Finish removing this node before adding it again"
-    [ ! -f "$dir/active" ] || cdn_error "Node domain $NODE_DOMAIN is already configured"
-}
-
-input_bridge_settings() {
-    local shared="$1"
-    local response
-    [ ! -e /opt/remnanode/docker-compose.yml ] && [ ! -e /opt/remnanode/.env-node ] &&
-        [ ! -e /opt/remnanode/nginx.conf ] &&
-        [ ! -e "$CDN_RENEWAL_HOOK" ] ||
-        cdn_error "An existing Remnawave node or renewal hook is already configured on this server"
-    check_cdn_bridge_https_port "$shared"
-    input_cdn_panel_url
-    read_cdn_input PANEL_IP "Panel IP address: "
-    if ! validate_cdn_ip "$PANEL_IP"; then
-        echo
-        cdn_error "Invalid panel IP"
-    fi
-    input_cdn_api_token
-    response=$(api_request GET /api/nodes '' true) && [ "${response##*$'\n'}" = 200 ] ||
-        cdn_error "Failed to access the panel API. Check the panel domain and API token"
-    input_cdn_node_domain
-    input_cdn_node_ip
-    get_cdn_bridge_ip
-    check_exit_setup_state
-
-    rm -f -- "$CDN_BRIDGE_REMOVAL_FILE" || cdn_error "Failed to clear the previous bridge removal state"
-    if [ "$shared" = true ]; then
-        touch "$CDN_SHARED_FRONTEND_FILE" || cdn_error "Failed to save the shared frontend mode"
-    else
-        rm -f -- "$CDN_SHARED_FRONTEND_FILE" || cdn_error "Failed to clear the shared frontend mode"
-    fi
-    save_cdn_credentials || cdn_error "Failed to save bridge credentials"
-}
-
 
 #========================
 # CDN BRIDGE CONFIGURATION
 #========================
 
-NODE_VERSION="3.4.6"
 BRIDGE_NGINX_IMAGE="nginx:1.30"
 BRIDGE_NGINX_CONF="/opt/remnanode/nginx.conf"
-
-state_file() {
-    local file="$1"
-    shift
-    printf '%s\n' "$1" > "$file.tmp" && mv -fT -- "$file.tmp" "$file"
-}
+readonly LEGACY_BRIDGE_COMPOSE_SHA256="be0510b9ecbab0f435ec46364e7709ddc2e2e39ad114fb29a992085b0cd5467c"
 
 read_state() {
     if [ -f "$1" ]; then
@@ -1808,8 +1676,7 @@ api_request() {
     local path="$2"
     local body="${3:-}"
     local include_status="${4:-false}"
-    local args=(-sS --connect-timeout 5 --max-time 25 -X "$method"
-        -H "Authorization: Bearer $API_TOKEN"
+    local args=(-q -sS --connect-timeout 5 --max-time 25 -X "$method"
         -H 'Content-Type: application/json'
         -H 'X-Remnawave-Client-Type: browser')
     if [ "$include_status" = true ]; then
@@ -1818,10 +1685,9 @@ api_request() {
         args+=(-f)
     fi
     if [ -n "$body" ]; then
-        curl "${args[@]}" --data-binary @- "$PANEL_URL$path" <<< "$body"
-    else
-        curl "${args[@]}" "$PANEL_URL$path"
+        args+=(--data-binary @-)
     fi
+    curl "${args[@]}" -H @<(printf 'Authorization: Bearer %s\n' "$API_TOKEN") "$PANEL_URL$path" <<< "$body"
 }
 
 api_read() {
@@ -1888,56 +1754,12 @@ find_panel_objects() {
     ' <<< "$response"
 }
 
-panel_object_id() {
-    local path="$1"
-    local object="$2"
-    jq -er --arg path "$path" '
-        if $path == "/api/users" then .id // .uuid else .uuid end |
-        select((type == "number" and . > 0) or (type == "string" and length > 0))
-    ' <<< "$object"
-}
-
 report_unconfirmed_panel_object() {
     local path="$1"
     local file="$2"
     printf 'A panel object matches the name in %s, but ownership was not confirmed for %s. Verify the object in the panel before continuing.\n' \
         "$file.request" "$path" >&2
     return 1
-}
-
-create_object() {
-    local file="$1"
-    local path="$2"
-    local body="$3"
-    local fallback_name="${4:-}"
-    local intent="$file.request"
-    local objects result object_id
-    if [ -s "$file" ]; then
-        rm -f -- "$intent"
-        return $?
-    fi
-    objects=$(find_panel_objects "$path" "$body") || return 1
-    if [ -s "$intent" ]; then
-        [ "$objects" = '[]' ] || report_unconfirmed_panel_object "$path" "$file" || return 1
-        if [ "$(cat "$intent")" != "$body" ]; then
-            printf 'Saved creation request differs for %s\n' "$path" >&2
-            return 1
-        fi
-    else
-        if [ "$objects" != '[]' ] && [ -n "$fallback_name" ]; then
-            body=$(jq -ce --arg name "$fallback_name" '.name = $name' <<< "$body") &&
-                objects=$(find_panel_objects "$path" "$body") || return 1
-        fi
-        if [ "$objects" != '[]' ]; then
-            printf 'A panel object already uses the requested name for %s\n' "$path" >&2
-            return 1
-        fi
-        state_file "$intent" "$body" || return 1
-    fi
-
-    result=$(api_write POST "$path" "$body") &&
-        object_id=$(panel_object_id "$path" "$result") || return 1
-    state_file "$file" "$object_id" && rm -f -- "$intent"
 }
 
 read_panel_object_id() {
@@ -1956,15 +1778,14 @@ read_panel_object_id() {
 delete_object() {
     local path="$1"
     local file="$2"
-    local uuid status
+    local uuid response status
     uuid=$(read_panel_object_id "$path" "$file") || return 1
     if [ -z "$uuid" ]; then
         rm -f -- "$file.request"
         return $?
     fi
-    status=$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 25 --request DELETE \
-        -H "Authorization: Bearer $API_TOKEN" \
-        -H 'X-Remnawave-Client-Type: browser' "$PANEL_URL$path/$uuid") || return 1
+    response=$(api_request DELETE "$path/$uuid" '' true) || return 1
+    status=${response##*$'\n'}
     if [[ ! "$status" =~ ^2[0-9][0-9]$ && "$status" != 404 ]]; then
         printf 'DELETE %s returned HTTP %s\n' "$path" "$status" >&2
         return 1
@@ -2072,22 +1893,6 @@ update_squad() {
 
     printf 'Squad %s kept changing before the inbound update\n' "$squad_uuid" >&2
     return 1
-}
-
-generate_exit_config() {
-    local dir="$1"
-    local profile
-    profile=$(jq -er '.profile' "$dir/node.json") || return 1
-    api_read "/api/config-profiles/$profile" | jq -ce --slurpfile node "$dir/node.json" '
-        select(.uuid == $node[0].profile and .name == "YaCDNConfig") |
-        .config | select(all(.routing.rules[]; .inboundTag == null)) |
-        .inbounds = [{
-            tag:("Exit_" + $node[0].name),listen:"127.0.0.1",port:$node[0].port,protocol:"vless",
-            settings:{clients:[],decryption:"none"},
-            sniffing:{enabled:true,routeOnly:true,destOverride:["http","tls","quic"]},
-            streamSettings:{network:"xhttp",security:"none",xhttpSettings:{path:"/api/v1/stream/",mode:"auto"}}
-        }]
-    '
 }
 
 generate_bridge_config() {
@@ -2231,63 +2036,90 @@ write_bridge_nginx() {
     cat -- "$candidate" > "$BRIDGE_NGINX_CONF"
 }
 
-write_bridge_compose() {
-    local secret="$1"
-    install -d -m 755 /opt/remnanode || return 1
-    printf '### APP ###\nNODE_PORT=2222\n\n### XRAY ###\nSECRET_KEY=%s\n' "$secret" > /opt/remnanode/.env-node || return 1
-    cat > /opt/remnanode/docker-compose.yml <<EOF
-services:
-  remnawave-nginx:
-    image: $BRIDGE_NGINX_IMAGE
-    container_name: remnawave-nginx
-    hostname: remnawave-nginx
-    restart: always
-    ulimits:
-      nofile:
-        soft: 65535
-        hard: 65535
-    volumes:
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      - /etc/letsencrypt/live:/etc/letsencrypt/live:ro
-      - /etc/letsencrypt/archive:/etc/letsencrypt/archive:ro
-    command: sh -c 'sed -ri "s/worker_connections[[:space:]]+[0-9]+;/worker_connections 16384;/" /etc/nginx/nginx.conf && nginx -g "daemon off;"'
-    network_mode: host
-    depends_on:
-      - remnanode
-    logging:
-      driver: 'json-file'
-      options:
-        max-size: '30m'
-        max-file: '5'
-
-  remnanode:
-    image: remnawave/node:$NODE_VERSION
-    container_name: remnanode
-    hostname: remnanode
-    restart: always
-    ulimits:
-      nofile:
-        soft: 1048576
-        hard: 1048576
-    cap_add:
-      - NET_ADMIN
-    network_mode: host
-    env_file:
-      - path: /opt/remnanode/.env-node
-        required: true
-    volumes:
-      - /dev/shm:/dev/shm:rw
-    logging:
-      driver: 'json-file'
-      options:
-        max-size: '30m'
-        max-file: '5'
-EOF
+reload_cdn_nginx() {
+    local app_dir="${1:-/opt/remnanode}"
+    (cd "$app_dir" && docker compose exec -T remnawave-nginx nginx -t &&
+        docker compose exec -T remnawave-nginx nginx -s reload) >&2
 }
 
-reload_bridge_nginx() {
-    (cd /opt/remnanode && docker compose exec -T remnawave-nginx nginx -t &&
-        docker compose exec -T remnawave-nginx nginx -s reload) >&2
+is_interrupted_bridge_nginx_write() {
+    local backup="$CDN_BRIDGE_DIR/nginx.before"
+    local candidate="$CDN_BRIDGE_DIR/nginx.next"
+    local path size
+
+    for path in "$CDN_BRIDGE_DIR/nginx.pending" "$backup" "$candidate" "$BRIDGE_NGINX_CONF"; do
+        [ -f "$path" ] && [ ! -L "$path" ] && [ -O "$path" ] &&
+            [[ "$(stat -c '%a %h' -- "$path")" =~ ^[0-7][0145][0145]\ 1$ ]] || return 1
+    done
+    [ -s "$backup" ] && [ -s "$candidate" ] || return 1
+    size=$(stat -c '%s' -- "$BRIDGE_NGINX_CONF") || return 1
+    cmp -s -n "$size" -- "$BRIDGE_NGINX_CONF" "$candidate" ||
+        cmp -s -n "$size" -- "$BRIDGE_NGINX_CONF" "$backup" || return 1
+    validate_bridge_nginx "$backup"
+}
+
+verify_legacy_bridge_services() {
+    local dir="${BRIDGE_NGINX_CONF%/*}"
+    local compose="$dir/docker-compose.yml"
+    local path digest services service
+
+    if [ -f "$CDN_BRIDGE_DIR/renewal.owned" ] && { [ -e "$CDN_RENEWAL_HOOK" ] || [ -L "$CDN_RENEWAL_HOOK" ]; }; then
+        [ -f "$CDN_RENEWAL_HOOK" ] && [ ! -L "$CDN_RENEWAL_HOOK" ] &&
+            cmp -s -- "$CDN_RENEWAL_HOOK" - <<EOF || return 1
+#!/bin/bash
+
+domain=\${RENEWED_LINEAGE##*/}
+[[ "\$domain" == cdn.* ]] && [ -f "$CDN_BRIDGE_DIR/nodes/\${domain#cdn.}/route.json" ] || exit 0
+cd /opt/remnanode &&
+    docker compose exec -T remnawave-nginx nginx -t &&
+    docker compose exec -T remnawave-nginx nginx -s reload
+EOF
+    fi
+
+    [ ! -L "$dir" ] && [ ! -L "$CDN_BRIDGE_DIR/containers.owned" ] || return 1
+    if [ ! -f "$CDN_BRIDGE_DIR/containers.owned" ]; then
+        [ ! -f "$CDN_BRIDGE_DIR/nginx.pending" ] && [ ! -f "$CDN_BRIDGE_DIR/containers" ]
+        return
+    fi
+    for path in "$compose" "$dir/.env-node" "$BRIDGE_NGINX_CONF" "$BRIDGE_NGINX_CONF.tmp"; do
+        [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || return 1
+    done
+    for path in "$CDN_BRIDGE_DIR"/nginx.{before,next,pending}; do
+        [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } || return 1
+    done
+    for path in "$BRIDGE_NGINX_CONF" "$BRIDGE_NGINX_CONF.tmp"; do
+        [ -f "$path" ] || continue
+        cmp -s -- "$path" "$CDN_BRIDGE_DIR/nginx.next" ||
+            cmp -s -- "$path" "$CDN_BRIDGE_DIR/nginx.before" ||
+            { [ "$path" = "$BRIDGE_NGINX_CONF" ] && is_interrupted_bridge_nginx_write; } || return 1
+    done
+    if [ -f "$dir/.env-node" ]; then
+        awk 'NR == 1 && $0 == "### APP ###" { next }
+            NR == 2 && $0 == "NODE_PORT=2222" { next }
+            NR == 3 && !NF { next }
+            NR == 4 && $0 == "### XRAY ###" { next }
+            NR == 5 && /^SECRET_KEY=.+$/ { next }
+            { exit 1 }
+            END { if (NR != 5) exit 1 }' "$dir/.env-node" || return 1
+    fi
+    if [ -f "$compose" ]; then
+        digest=$(sha256sum < "$compose") || return 1
+        [ "${digest%% *}" = "$LEGACY_BRIDGE_COMPOSE_SHA256" ] || return 1
+    fi
+    if [ ! -f "$compose" ] && [ ! -f "$CDN_BRIDGE_DIR/containers" ]; then
+        return 0
+    fi
+    services=$(docker ps -a --filter label=com.docker.compose.project=remnanode \
+        --format '{{.Names}}|{{.Image}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.project.config_files"}}') || return 1
+    while IFS= read -r service; do
+        case "$service" in
+            "") continue ;;
+            "remnawave-nginx|$BRIDGE_NGINX_IMAGE|remnawave-nginx|$compose"|"remnanode|remnawave/node:3.4.6|remnanode|$compose")
+                [ -f "$compose" ] && [ -f "$dir/.env-node" ] || return 1
+                ;;
+            *) return 1 ;;
+        esac
+    done <<< "$services"
 }
 
 restore_bridge_nginx() {
@@ -2306,7 +2138,7 @@ restore_bridge_nginx() {
     running=$(cd /opt/remnanode && docker compose ps --status running --services remnawave-nginx) || return 1
     if [ "$running" = remnawave-nginx ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
-        reload_bridge_nginx || return 1
+        reload_cdn_nginx || return 1
     elif [ -f "$CDN_BRIDGE_DIR/containers" ]; then
         echo -e "${GRAY}  ${ARROW}${NC} Starting Nginx"
         (cd /opt/remnanode && docker compose up -d --no-deps remnawave-nginx &&
@@ -2329,219 +2161,6 @@ finish_bridge_run() {
     fi
     rm -f -- "$COMMAND_LOG"
     exit "$status"
-}
-
-has_bridge_certificate() {
-    local cert_dir="/etc/letsencrypt/live/cdn.$NODE_DOMAIN"
-    [ -s "$cert_dir/fullchain.pem" ] && [ -s "$cert_dir/privkey.pem" ] &&
-        openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkhost "cdn.$NODE_DOMAIN" | grep -q "does match certificate" &&
-        openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkend 0 > /dev/null
-}
-
-input_cloudflare_credentials() {
-    if has_bridge_certificate; then
-        return 0
-    fi
-
-    read_cdn_input CERT_EMAIL "Cloudflare Email: "
-    while [ -z "$CERT_EMAIL" ]; do
-        echo
-        echo -e "${RED}${CROSS}${NC} Cloudflare Email cannot be empty!"
-        echo
-        read_cdn_input CERT_EMAIL "Cloudflare Email: "
-    done
-    local api_key
-    read_cdn_input api_key "Cloudflare API Key: " "$CYAN" true
-    while [ -z "$api_key" ]; do
-        echo
-        echo -e "${RED}${CROSS}${NC} Cloudflare API Key cannot be empty!"
-        echo
-        read_cdn_input api_key "Cloudflare API Key: " "$CYAN" true
-    done
-
-    install -d -m 700 "$HOME/.secrets/certbot" &&
-        state_file "$HOME/.secrets/certbot/$NODE_DOMAIN.ini" \
-            "$(printf 'dns_cloudflare_email = %s\ndns_cloudflare_api_key = %s' "$CERT_EMAIL" "$api_key")" &&
-        chmod 600 "$HOME/.secrets/certbot/$NODE_DOMAIN.ini"
-}
-
-configure_certificate() {
-    if has_bridge_certificate; then
-        return 0
-    fi
-    if [ -z "${CERT_EMAIL:-}" ] || [ ! -s "$HOME/.secrets/certbot/$NODE_DOMAIN.ini" ]; then
-        printf '%s\n' 'Cloudflare credentials are missing.' >&2
-        return 1
-    fi
-
-    certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$HOME/.secrets/certbot/$NODE_DOMAIN.ini" \
-        --dns-cloudflare-propagation-seconds 30 \
-        --cert-name "cdn.$NODE_DOMAIN" -d "cdn.$NODE_DOMAIN" \
-        --email "$CERT_EMAIL" --agree-tos --non-interactive --key-type ecdsa --elliptic-curve secp384r1 >&2
-}
-
-configure_renewal() {
-    install -d /etc/letsencrypt/renewal-hooks/deploy &&
-        touch "$CDN_BRIDGE_DIR/renewal.owned" || return 1
-    cat > "$CDN_RENEWAL_HOOK" <<EOF || return 1
-#!/bin/bash
-
-domain=\${RENEWED_LINEAGE##*/}
-[[ "\$domain" == cdn.* ]] && [ -f "$CDN_BRIDGE_DIR/nodes/\${domain#cdn.}/route.json" ] || exit 0
-cd /opt/remnanode &&
-    docker compose exec -T remnawave-nginx nginx -t &&
-    docker compose exec -T remnawave-nginx nginx -s reload
-EOF
-    chmod 750 "$CDN_RENEWAL_HOOK"
-}
-
-snapshot_exit() {
-    local dir="$1"
-    local nodes hosts node host squads count name inbound_uuid profile_uuid
-    nodes=$(api_read /api/nodes) && hosts=$(api_read /api/hosts) &&
-        squads=$(api_read /api/internal-squads) || cdn_error "Failed to fetch node, hosts or squads"
-    nodes=$(jq -ce --arg domain "$NODE_DOMAIN" 'arrays | map(select(.address == $domain))' <<< "$nodes") ||
-        cdn_error "Failed to match nodes by panel address"
-    count=$(jq -er 'length' <<< "$nodes") || cdn_error "Failed to count matching nodes"
-    [ "$count" -eq 1 ] || cdn_error "Expected one node with panel address $NODE_DOMAIN, found $count"
-    node=$(jq -ce '.[0]' <<< "$nodes") && name=$(jq -er '.name | strings | select(length > 0)' <<< "$node") ||
-        cdn_error "Could not read the node name for $NODE_DOMAIN"
-    [[ "$name" =~ ^CDN-[1-9][0-9]*$ ]] || cdn_error "Node $name has the wrong name for Yandex CDN setup: expected CDN-N"
-    jq -e '.isConnected == true' <<< "$node" > /dev/null || cdn_error "Node $name is not connected to the panel"
-    jq -e '.configProfile.activeInbounds | arrays | length == 1' <<< "$node" > /dev/null ||
-        cdn_error "Node $name must have exactly one active inbound"
-    jq -e '.configProfile.activeInbounds[0].tag == ("YA-" + .name)' <<< "$node" > /dev/null ||
-        cdn_error "Node $name must use inbound tag YA-$name"
-    jq -e '.configProfile.activeInbounds[0].port == (9999 + (.name[4:] | tonumber))' <<< "$node" > /dev/null ||
-        cdn_error "Node $name has the wrong Yandex CDN inbound port"
-    inbound_uuid=$(jq -er '.configProfile.activeInbounds[0].uuid' <<< "$node") &&
-        profile_uuid=$(jq -er '.configProfile.activeConfigProfileUuid' <<< "$node") ||
-        cdn_error "Original CDN inbound not found"
-    host=$(jq -ce --arg inbound "$inbound_uuid" --arg profile "$profile_uuid" --arg cdn "cdn.$NODE_DOMAIN" '
-        [.[] | select(.inbound.configProfileInboundUuid == $inbound)] |
-        select(length == 1) | .[0] |
-        select(.inbound.configProfileUuid == $profile and .port == 443 and .securityLayer == "TLS") |
-        select(.sni == $cdn and .host == $cdn and .path == "/api/v1/stream") |
-        select(.xhttpExtraParams.mode == "packet-up" and .xhttpExtraParams.path == .path) |
-        select(.mapper == null or .mapper == {})
-    ' <<< "$hosts") || cdn_error "Expected one matching Yandex CDN host"
-    validate_cdn_ip "$(jq -r '.address' <<< "$host")" || cdn_error "Invalid CDN IP address"
-    check_cdn_dependencies "$hosts" "$nodes" "$(jq -r '.uuid' <<< "$host")" "$inbound_uuid" \
-        "$(jq -r '.uuid' <<< "$node")" || cdn_error "Another host or node uses the CDN inbound"
-    local access
-    access=$(jq -ce --arg inbound "$inbound_uuid" \
-        '[.internalSquads[] | select(any(.inbounds[]; .uuid == $inbound)) | .uuid] | select(length > 0)' <<< "$squads") ||
-        cdn_error "The direct host inbound has no user squad"
-    mkdir -p "$dir" &&
-        state_file "$dir/host.json" "$(jq -c '{uuid,inbound,address,port,path,sni,host,alpn,securityLayer,xhttpExtraParams,overrideSniFromAddress,keepSniBlank}' <<< "$host")" &&
-        state_file "$dir/squads.json" "$access" &&
-        state_file "$dir/node.json" "$(jq -c --arg ip "$NODE_IP" '{uuid,name,ip:$ip,address,tag:.configProfile.activeInbounds[0].tag,port:.configProfile.activeInbounds[0].port,profile:.configProfile.activeConfigProfileUuid,inbounds:[.configProfile.activeInbounds[].uuid]}' <<< "$node")" ||
-        cdn_error "Failed to save node state"
-}
-
-ensure_exit_profile() {
-    local dir="$1"
-    local file="$dir/exit-profile"
-    local id profile saved_inbound
-
-    id=$(read_panel_object_id /api/config-profiles "$file") || return 1
-    if [ -z "$id" ]; then
-        local name config body
-        name=$(jq -er '.name' "$dir/node.json") &&
-            config=$(generate_exit_config "$dir") &&
-            body=$(jq -c --arg name "$name" '{name:$name,config:.}' <<< "$config") || return 1
-        create_object "$file" /api/config-profiles "$body" &&
-            id=$(read_state "$file") || return 1
-    fi
-
-    rm -f -- "$file.request" && profile=$(api_read "/api/config-profiles/$id") &&
-        saved_inbound=$(read_state "$dir/exit-inbound") || return 1
-    jq -er --arg saved "$saved_inbound" --slurpfile node "$dir/node.json" '
-        select(.name == $node[0].name) |
-        .inbounds | select(type == "array" and length == 1) | .[0] |
-        select(.type == "vless" and .network == "xhttp" and .port == $node[0].port) |
-        select(.tag == ("Exit_" + $node[0].name) and ($saved == "" or .uuid == $saved)) |
-        .uuid | select(type == "string" and length > 0)
-    ' <<< "$profile"
-}
-
-load_bridge_name_suffix() {
-    local file="$CDN_BRIDGE_DIR/name-suffix"
-    local object
-    BRIDGE_NAME_SUFFIX=""
-    if [ -e "$file" ]; then
-        BRIDGE_NAME_SUFFIX=$(read_state "$file") &&
-            [[ "$BRIDGE_NAME_SUFFIX" =~ ^-[0-9]+-[0-9]+-[0-9]+-[0-9]+$ ]]
-        return $?
-    fi
-
-    for object in backend-squad backend-user bridge-profile bridge-node; do
-        if [ -s "$CDN_BRIDGE_DIR/$object" ] || [ -s "$CDN_BRIDGE_DIR/$object.request" ]; then
-            return 0
-        fi
-    done
-    validate_cdn_ip "$BRIDGE_IP" || return 1
-    BRIDGE_NAME_SUFFIX="-${BRIDGE_IP//./-}"
-    state_file "$file" "$BRIDGE_NAME_SUFFIX"
-}
-
-ensure_backend_user() {
-    local inbound_uuid="$1"
-    local squad_name="Bridge-Ya-CDN${BRIDGE_NAME_SUFFIX}"
-    local username="bridge_ya_cdn${BRIDGE_NAME_SUFFIX}"
-    local body squad user_id user
-
-    body=$(jq -cn --arg name "$squad_name" --arg inbound "$inbound_uuid" '{name:$name,inbounds:[$inbound]}') || return 1
-    create_object "$CDN_BRIDGE_DIR/backend-squad" /api/internal-squads "$body" || return 1
-    squad=$(read_state "$CDN_BRIDGE_DIR/backend-squad")
-    update_squad "$squad" "$inbound_uuid" add || return 1
-
-    body=$(jq -cn --arg username "$username" --arg squad "$squad" \
-        '{username:$username,expireAt:"2099-12-31T23:59:59Z",status:"ACTIVE",trafficLimitBytes:0,activeInternalSquads:[$squad]}') || return 1
-    create_object "$CDN_BRIDGE_DIR/backend-user" /api/users "$body" || return 1
-    user_id=$(read_state "$CDN_BRIDGE_DIR/backend-user") && [ -n "$user_id" ] || return 1
-
-    user=$(api_read "/api/users/by-username/$username") || return 1
-    jq -er --arg id "$user_id" '
-        select((.id // .uuid | tostring) == $id) | .vlessUuid | select(type == "string" and length > 0)
-    ' <<< "$user"
-}
-
-save_bridge_route() {
-    local dir="$1"
-    [ ! -s "$dir/route.json" ] || return 0
-    local base_port=10000
-    local routes index route listeners name inbound outbound inbounds
-    routes=$(list_routes all) && listeners=$(ss -H -ltn) &&
-        name=$(jq -er '.name' "$dir/node.json") || return 1
-    inbound="In_$name"
-    outbound="To_$name"
-    if jq -e --arg domain "${NODE_DOMAIN,,}" --arg inbound "$inbound" --arg outbound "$outbound" '
-        any(.[]; (.domain | ascii_downcase) == $domain or .inbound == $inbound or .outbound == $outbound)
-    ' <<< "$routes" > /dev/null; then
-        printf 'A bridge route already exists for %s\n' "$NODE_DOMAIN" >&2
-        return 1
-    fi
-    inbounds=$(api_read /api/config-profiles/inbounds) || return 1
-    jq -e --arg inbound "$inbound" '.inbounds | arrays | all(.[]; .tag != $inbound)' <<< "$inbounds" > /dev/null || {
-        printf 'Could not verify that inbound tag %s is available\n' "$inbound" >&2
-        return 1
-    }
-
-    index=0
-    while jq -e --argjson port "$((base_port + index))" '
-        any(.[]; .port == $port)
-    ' <<< "$routes" > /dev/null ||
-        awk -v port="$((base_port + index))" '$4 ~ (":" port "$") { found=1 } END { exit !found }' <<< "$listeners"; do
-        index=$((index + 1))
-        [ "$index" -lt 100 ] || return 1
-    done
-    route=$(jq -cn --arg domain "$NODE_DOMAIN" --arg ip "$NODE_IP" --arg name "$name" \
-        --arg inbound "$inbound" --arg outbound "$outbound" \
-        --slurpfile node "$dir/node.json" --argjson port "$((base_port + index))" '
-        {domain:$domain,ip:$ip,nodeName:$name,port:$port,inbound:$inbound,outbound:$outbound,
-         tag:$node[0].tag,exitPort:$node[0].port,profile:$node[0].profile}
-    ') && state_file "$dir/route.json" "$route"
 }
 
 verify_bridge_profile_hosts() {
@@ -2582,37 +2201,15 @@ update_bridge_profile() {
     local config body profile current
     config=$(generate_bridge_config "$routes") || return 1
     profile=$(read_state "$CDN_BRIDGE_DIR/bridge-profile")
-    if [ -n "$profile" ]; then
-        verify_bridge_profile_hosts "$profile" "$routes" || cdn_error "The hosts linked to the bridge profile have changed"
-        current=$(api_read "/api/config-profiles/$profile") || return 1
-        if printf '%s\n' "$current" "$config" | jq -se '.[0].config == .[1]' > /dev/null; then
-            printf '%s\n' "$current"
-            return 0
-        fi
-        body=$(jq -c --arg uuid "$profile" '{uuid:$uuid,config:.}' <<< "$config") || return 1
-        api_write PATCH /api/config-profiles "$body"
-    else
-        body=$(jq -c --arg name "Bridge-Ya-CDN${BRIDGE_NAME_SUFFIX}" '{name:$name,config:.}' <<< "$config") || return 1
-        create_object "$CDN_BRIDGE_DIR/bridge-profile" /api/config-profiles "$body" || return 1
-        api_read "/api/config-profiles/$(read_state "$CDN_BRIDGE_DIR/bridge-profile")"
+    [ -n "$profile" ] || return 1
+    verify_bridge_profile_hosts "$profile" "$routes" || cdn_error "The hosts linked to the bridge profile have changed"
+    current=$(api_read "/api/config-profiles/$profile") || return 1
+    if printf '%s\n' "$current" "$config" | jq -se '.[0].config == .[1]' > /dev/null; then
+        printf '%s\n' "$current"
+        return 0
     fi
-}
-
-ensure_bridge_node() {
-    local profile="$1"
-    local uuid inbounds body
-    local name="RU-Bridge-Ya-CDN"
-    [ ! -s "$CDN_BRIDGE_DIR/bridge-node" ] || return 0
-    if [ -n "$BRIDGE_NAME_SUFFIX" ]; then
-        name="RU-Bridge-YA${BRIDGE_NAME_SUFFIX}"
-    fi
-    uuid=$(jq -er '.uuid' <<< "$profile") && inbounds=$(jq -ce '[.inbounds[].uuid] | select(length > 0)' <<< "$profile") || return 1
-    body=$(jq -cn \
-        --arg name "$name" --arg address "$BRIDGE_IP" --arg uuid "$uuid" --argjson inbounds "$inbounds" '
-        {name:$name,address:$address,port:2222,countryCode:"RU",
-         configProfile:{activeConfigProfileUuid:$uuid,activeInbounds:$inbounds}}
-    ') || return 1
-    create_object "$CDN_BRIDGE_DIR/bridge-node" /api/nodes "$body"
+    body=$(jq -c --arg uuid "$profile" '{uuid:$uuid,config:.}' <<< "$config") || return 1
+    api_write PATCH /api/config-profiles "$body"
 }
 
 activate_bridge_inbounds() {
@@ -2766,18 +2363,6 @@ verify_original_access() {
     ' <<< "$squads" > /dev/null
 }
 
-update_cdn_panel_host() {
-    local dir="$1"
-    local inbound_uuid="$2"
-    local host
-    verify_saved_host "$dir" || return 1
-    host=$(build_bridge_host "$dir" "$inbound_uuid") || return 1
-    echo -e "${CYAN}${INFO}${NC} Updating host in panel..."
-    echo -e "${GRAY}  ${ARROW}${NC} Linking cdn.${NODE_DOMAIN} to the bridge inbound"
-    api_write PATCH /api/hosts "$host" > /dev/null && verify_saved_host "$dir" bridge || return 1
-    echo -e "${GREEN}${CHECK}${NC} Host updated"
-}
-
 restore_cdn_panel_host() {
     local dir="$1"
     local host
@@ -2801,11 +2386,9 @@ print_node_command() {
     if [ -n "$bridge_ip" ]; then
         arguments=" configure $domain $bridge_ip"
     fi
-    echo -e "${YELLOW}${WARNING}${NC} Action required"
-    echo
     echo -e "${CYAN}On $ip node ($domain), run:${NC}"
     echo
-    echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/main/scripts/bridge-xhttp-ya-cdn-node.sh)${arguments}${NC}"
+    echo -e "${WHITE}bash <(curl -fsSL https://raw.githubusercontent.com/supermegaelf/rm-files/main/scripts/bridge.sh)${arguments}${NC}"
 }
 
 check_exit_https() {
@@ -2827,59 +2410,22 @@ check_exit_https() {
     fi
 }
 
-check_xhttp_exit() (
-    local route="$1"
-    local config listening probe_pid attempt trace
-    listening=$(ss -H -ltn 'sport = :10999') || return 1
-    if [ -n "$listening" ]; then
-        printf '%s\n' 'Port 10999 is already in use.' >&2
-        return 1
-    fi
-    config=$(generate_bridge_config "$route" |
-        jq -ce '
-            .inbounds = [{tag:"PROBE",listen:"127.0.0.1",port:10999,protocol:"socks",
-                settings:{auth:"noauth"}}] |
-            .outbounds = [.outbounds[1]] | del(.routing)
-        ') || return 1
-    cd /opt/remnanode || return 1
-    docker compose exec -T remnanode sh -c '
-        umask 077
-        probe_config=$(mktemp) || exit 1
-        trap '\''rm -f -- "$probe_config"'\'' EXIT
-        cat > "$probe_config" &&
-            xray run -test -format json -c "$probe_config" >/dev/null &&
-            timeout 20 xray run -format json -c "$probe_config"
-    ' <<< "$config" >&2 &
-    probe_pid=$!
-    trap 'wait "$probe_pid" 2>/dev/null || true' EXIT
-    for ((attempt=1; attempt<=10; attempt++)); do
-        if [ -n "$(ss -H -ltn 'sport = :10999')" ]; then
-            trace=$(curl -fsS --noproxy '' --proxy socks5h://127.0.0.1:10999 \
-                --connect-timeout 4 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace) &&
-                grep -Eq '^ip=([0-9]{1,3}\.){3}[0-9]{1,3}$' <<< "$trace"
-            return $?
-        fi
-        kill -0 "$probe_pid" 2>/dev/null || return 1
-        sleep 1
-    done
-    return 1
-)
-
-probe_bridge_xhttp() {
+probe_cdn_xhttp() {
     local domain="$1"
-    local port="$2"
+    local ip="$2"
+    local port="${3:-}"
     local path="/api/v1/stream/"
     local session padding response status=0
 
     read -r session < /proc/sys/kernel/random/uuid || return 1
     printf -v padding '%0256d' 0
     response=$(curl -4 --noproxy '*' -s --http2 --connect-timeout 2 --max-time 3 \
-        --resolve "$domain:443:127.0.0.1" --header "X-Cache: https://$domain${path}?_q=$padding" \
+        --resolve "$domain:443:$ip" --header "X-Cache: https://$domain${path}?_q=$padding" \
         --dump-header - -o /dev/null "https://$domain$path$session") || status=$?
     [[ "$status" = 0 || "$status" = 28 ]] &&
         grep -Eq '^HTTP/2 200[[:space:]]*$' <<< "$response" &&
-        grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' <<< "$response" &&
-        grep -Eiq "^x-bridge-upstream:[[:space:]]*127\.0\.0\.1:$port[[:space:]]*$" <<< "$response"
+        grep -Eiq '^cache-control:[[:space:]]*no-store[[:space:]]*$' <<< "$response" || return 1
+    [ -z "$port" ] || grep -Eiq "^x-bridge-upstream:[[:space:]]*127\.0\.0\.1:$port[[:space:]]*$" <<< "$response"
 }
 
 check_bridge_routes() {
@@ -2890,7 +2436,7 @@ check_bridge_routes() {
         [[ "$port" =~ ^[0-9]+$ ]] || return 1
         for ((attempt=1; attempt<=5; attempt++)); do
             listeners=$(ss -H -ltn "sport = :$port") || return 1
-            if [[ "$listeners" == *"127.0.0.1:$port "* ]] && probe_bridge_xhttp "cdn.$domain" "$port"; then
+            if [[ "$listeners" == *"127.0.0.1:$port "* ]] && probe_cdn_xhttp "cdn.$domain" 127.0.0.1 "$port"; then
                 break
             fi
             if [ "$attempt" -lt 5 ]; then
@@ -2908,7 +2454,6 @@ check_bridge_routes() {
 confirm_cdn_origin() {
     local dir="$1"
     local origin_ip="$2"
-    local finalize_bridge="${3:-false}"
     local domain="${dir##*/}"
     local cdn_ip confirm
 
@@ -2920,10 +2465,6 @@ confirm_cdn_origin() {
     read_cdn_input confirm "Does XHTTP work through the new origin? (y/n): " "$YELLOW"
     echo
     [[ "$confirm" = y || "$confirm" = Y ]] || return 1
-    if [ "$finalize_bridge" = true ]; then
-        echo -e "${CYAN}${INFO}${NC} Finalizing XHTTP bridge..."
-        echo -e "${GRAY}  ${ARROW}${NC} Checking CDN HTTPS response"
-    fi
     curl -4 --noproxy '*' -fsS --connect-timeout 5 --max-time 12 --resolve "cdn.$domain:443:$cdn_ip" \
         -o /dev/null "https://cdn.$domain/" || return 1
 }
@@ -2940,184 +2481,6 @@ check_pending_node_changes() {
             cdn_error "Finish the pending operation for ${dir##*/} first, or select Remove bridge"
         fi
     done
-}
-
-setup_exit() {
-    local dir="$CDN_BRIDGE_DIR/nodes/$NODE_DOMAIN"
-    local operation="${1:-Preparing XHTTP bridge}"
-    local running_services=""
-
-    if [ -f "$CDN_BRIDGE_DIR/containers.owned" ] && [ -f /opt/remnanode/docker-compose.yml ]; then
-        running_services=$(cd /opt/remnanode && docker compose ps --status running --services) ||
-            cdn_error "Failed to check bridge services"
-    fi
-    if ! grep -Fxq remnawave-nginx <<< "$running_services"; then
-        check_cdn_bridge_https_port
-    fi
-
-    echo -e "${CYAN}${INFO}${NC} ${operation}..."
-    if [ ! -s "$dir/node.json" ]; then
-        check_exit_https "$NODE_DOMAIN" "$NODE_IP" || cdn_error "The direct node HTTPS check failed"
-        echo -e "${GRAY}  ${ARROW}${NC} Fetching hosts"
-        snapshot_exit "$dir"
-    elif [ "$(jq -r '.ip' "$dir/node.json")" != "$NODE_IP" ]; then
-        cdn_error "The selected IP differs from the saved node IP"
-    fi
-    local exit_inbound service_uuid routes profile bridge_inbound node_uuid squad confirm
-    save_bridge_route "$dir" || cdn_error "Failed to save the bridge route"
-    verify_saved_host "$dir" && verify_exit_profile "$dir" ||
-        cdn_error "The exit node or profile has changed since setup"
-    verify_original_inbound "$dir"
-    verify_original_access "$dir" || cdn_error "The original CDN profile or squad access has changed"
-    echo -e "${GRAY}  ${ARROW}${NC} Preparing the XHTTP exit profile"
-    exit_inbound=$(ensure_exit_profile "$dir") || cdn_error "Failed to prepare the exit profile"
-    state_file "$dir/exit-inbound" "$exit_inbound" || cdn_error "Failed to save the exit inbound"
-    load_bridge_name_suffix || cdn_error "Failed to load the bridge name suffix"
-    service_uuid=$(ensure_backend_user "$exit_inbound") || cdn_error "Failed to prepare the bridge backend user"
-    state_file "$CDN_BRIDGE_DIR/backend-vless" "$service_uuid" || cdn_error "Failed to save the backend user"
-    routes=$(list_routes "$dir") && profile=$(update_bridge_profile "$routes") &&
-        ensure_bridge_node "$profile" || cdn_error "Failed to prepare the bridge node in the panel"
-    bridge_inbound=$(jq -er --arg tag "$(jq -r '.inbound' "$dir/route.json")" \
-        '.inbounds[] | select(.tag == $tag) | .uuid' <<< "$profile") || cdn_error "Bridge inbound not found"
-    state_file "$dir/bridge-inbound" "$bridge_inbound" || cdn_error "Failed to save the inbound"
-    for squad in $(jq -r '.[]' "$dir/squads.json"); do
-        update_squad "$squad" "$bridge_inbound" add || cdn_error "Failed to update a user squad"
-    done
-
-    echo -e "${GRAY}  ${ARROW}${NC} Writing configuration"
-    local secret
-    if [ ! -f "$CDN_BRIDGE_DIR/containers" ]; then
-        secret=$(api_read /api/keygen | jq -er '.secretKey | select(length > 0)') ||
-            cdn_error "Failed to get the node Secret Key"
-        touch "$CDN_BRIDGE_DIR/containers.owned" || cdn_error "Failed to save bridge service ownership"
-    fi
-    write_bridge_nginx "$routes" || cdn_error "Failed to write Nginx configuration"
-    if [ ! -f "$CDN_BRIDGE_DIR/containers" ]; then
-        write_bridge_compose "$secret" ||
-            cdn_error "Failed to write Docker Compose configuration"
-    fi
-    if [ ! -f "$CDN_BRIDGE_DIR/containers" ] || ! grep -Fxq remnanode <<< "$running_services" ||
-        ! grep -Fxq remnawave-nginx <<< "$running_services"; then
-        echo -e "${GRAY}  ${ARROW}${NC} Starting bridge services"
-        (cd /opt/remnanode && docker compose config -q && docker compose up -d) >&2 ||
-            cdn_error "Failed to start bridge services"
-        touch "$CDN_BRIDGE_DIR/containers" || cdn_error "Failed to save bridge service state"
-    fi
-    activate_bridge_inbounds "$profile" || cdn_error "Failed to activate the bridge inbounds"
-    if grep -Fxq remnawave-nginx <<< "$running_services"; then
-        echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
-        reload_bridge_nginx || cdn_error "Failed to reload Nginx"
-    fi
-    wait_for_inbound "$(read_state "$CDN_BRIDGE_DIR/bridge-node")" "$bridge_inbound" ||
-        cdn_error "The panel cannot reach the bridge inbound"
-    if is_shared_cdn_frontend; then
-        if ! cmp -s "$HAPROXY_CONFIG" <(generate_haproxy_config "$NODES_FILE" false true) ||
-            ! systemctl is-active --quiet haproxy; then
-            publish_nodes false "$NODES_FILE" true
-        else
-            echo -e "${GRAY}  ${ARROW}${NC} Reloading HAProxy"
-            reload_haproxy || cdn_error "Failed to reload HAProxy"
-        fi
-    fi
-    echo -e "${GRAY}  ${ARROW}${NC} Checking Nginx HTTPS and XHTTP listeners"
-    check_bridge_routes "$routes" || cdn_error "The bridge XHTTP check failed"
-    rm -f -- "$CDN_BRIDGE_DIR/nginx.pending" || cdn_error "Failed to confirm the Nginx update"
-
-    echo -e "${GREEN}${CHECK}${NC} XHTTP bridge prepared"
-
-    echo
-    node_uuid=$(jq -er '.uuid' "$dir/node.json") || cdn_error "Saved node UUID not found"
-    verify_original_inbound "$dir"
-    verify_saved_host "$dir" && verify_exit_profile "$dir" ||
-        cdn_error "The exit node or profile has changed since setup"
-    verify_original_access "$dir" || cdn_error "The original CDN profile or user squad access has changed for $NODE_DOMAIN"
-    touch "$dir/switching" || cdn_error "Failed to save the node switch state"
-    print_node_command "$NODE_DOMAIN" "$NODE_IP" "$BRIDGE_IP"
-    echo
-    read_cdn_input confirm "Is the node configuration applied? (y/n): " "$YELLOW"
-    echo
-    [[ "$confirm" = y || "$confirm" = Y ]] ||
-        cdn_error "Node setup is pending. Run Add node to continue or Remove node to restore direct access"
-
-    verify_exit_profile "$dir" || cdn_error "The exit node or profile has changed since setup"
-    echo -e "${CYAN}${INFO}${NC} Switching node to the exit profile..."
-    echo -e "${GRAY}  ${ARROW}${NC} Activating the exit profile"
-    assign_profile "$node_uuid" "$(read_state "$dir/exit-profile")" "$(jq -cn --arg id "$exit_inbound" '[$id]')" &&
-        wait_for_inbound "$node_uuid" "$exit_inbound" || cdn_error "Failed to activate the exit profile"
-    echo -e "${GREEN}${CHECK}${NC} Exit profile activated"
-    echo
-
-    echo -e "${CYAN}${INFO}${NC} Checking XHTTP connection..."
-    echo -e "${GRAY}  ${ARROW}${NC} Checking HTTPS on the node"
-    check_exit_https "$NODE_DOMAIN" "$NODE_IP" ||
-        cdn_error "The bridge cannot reach the exit over HTTP/2 with a valid certificate. Run Add node to retry or Remove node to restore direct access"
-    echo -e "${GRAY}  ${ARROW}${NC} Checking XHTTP traffic through the exit"
-    check_xhttp_exit "$(jq -sc '.' "$dir/route.json")" ||
-        cdn_error "XHTTP traffic check failed. Run Add node to retry or Remove node to restore direct access"
-    echo -e "${GREEN}${CHECK}${NC} XHTTP connection to the exit verified"
-
-    echo
-    update_cdn_panel_host "$dir" "$bridge_inbound" || cdn_error "Failed to publish the bridge host"
-    echo
-    confirm_cdn_origin "$dir" "$BRIDGE_IP" true ||
-        cdn_error "CDN setup is pending. Run Add node to continue or Remove node to restore direct access"
-    echo -e "${GRAY}  ${ARROW}${NC} Saving active route"
-    touch "$dir/active" || cdn_error "Failed to save the active bridge route"
-    echo -e "${GREEN}${CHECK}${NC} XHTTP bridge activated"
-}
-
-install_cdn_bridge() {
-    check_cdn_bridge_https_port
-    input_cloudflare_credentials || cdn_error "Failed to read Cloudflare credentials"
-
-    echo
-    echo -e "${GREEN}Installing packages${NC}"
-    echo -e "${GREEN}===================${NC}"
-    echo
-    install_cdn_packages
-    configure_certificate || cdn_error "Failed to prepare the bridge certificate"
-    configure_renewal || cdn_error "Failed to configure certificate renewal"
-    touch "$CDN_BRIDGE_DIR/bridge.ready" || cdn_error "Failed to save bridge preparation state"
-    echo
-    echo -e "${GREEN}Updating panel${NC}"
-    echo -e "${GREEN}==============${NC}"
-    echo
-    setup_exit
-    echo
-    echo -e "${PURPLE}========================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Installation complete"
-    echo -e "${PURPLE}========================${NC}"
-    echo
-}
-
-add_cdn_node() {
-    echo
-    echo -e "${PURPLE}=========${NC}"
-    echo -e "${WHITE}Add Node${NC}"
-    echo -e "${PURPLE}=========${NC}"
-    echo
-    load_cdn_credentials
-    input_cdn_node_domain
-    input_cdn_node_ip
-    echo -e "${CYAN}Bridge IP: ${WHITE}${BRIDGE_IP}${NC}"
-    check_pending_node_changes "$CDN_BRIDGE_DIR/nodes/$NODE_DOMAIN"
-    check_exit_setup_state
-    if [ ! -f "$CDN_BRIDGE_DIR/bridge.ready" ]; then
-        install_cdn_bridge
-        return
-    fi
-    input_cloudflare_credentials || cdn_error "Failed to read Cloudflare credentials"
-    configure_certificate || cdn_error "Failed to prepare the bridge certificate"
-    echo
-    echo -e "${GREEN}Updating panel${NC}"
-    echo -e "${GREEN}==============${NC}"
-    echo
-    setup_exit 'Adding node'
-    echo
-    echo -e "${PURPLE}=============${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Node added"
-    echo -e "${PURPLE}=============${NC}"
-    echo
 }
 
 verify_exit_restoration() {
@@ -3158,6 +2521,10 @@ restore_exit() {
     fi
     touch "$dir/removing" || cdn_error "Failed to save the node removal state"
     if [ -f "$dir/switching" ] && [ ! -f "$dir/direct-restored" ]; then
+        echo -e "${YELLOW}${WARNING}${NC} Schedule downtime for this cutover. CDN traffic may be interrupted until the original origin is restored and the change propagates."
+        echo
+        echo -e "${YELLOW}${WARNING}${NC} Action required"
+        echo
         print_node_command "$domain" "$ip"
         echo
         read_cdn_input confirm "Is the previous node configuration restored? (y/n): " "$YELLOW"
@@ -3327,7 +2694,7 @@ remove_cdn_node() {
         write_bridge_nginx "$routes" ||
         cdn_error "Failed to update the remaining routes"
     echo -e "${GRAY}  ${ARROW}${NC} Reloading Nginx"
-    reload_bridge_nginx || cdn_error "Failed to reload Nginx"
+    reload_cdn_nginx || cdn_error "Failed to reload Nginx"
     echo -e "${GRAY}  ${ARROW}${NC} Checking remaining HTTPS and XHTTP listeners"
     check_bridge_routes "$routes" || cdn_error "A remaining bridge XHTTP route did not respond"
     rm -f -- "$CDN_BRIDGE_DIR/nginx.pending" || cdn_error "Failed to confirm the Nginx update"
@@ -3340,12 +2707,15 @@ remove_cdn_node() {
 }
 
 remove_ufw_rule() {
-    local rule="$1"
+    local comment="$1"
     shift
+    local rule="ufw $* comment '$comment'"
     local rules
     rules=$(LC_ALL=C ufw show added) || return 1
     if grep -Fxq "$rule" <<< "$rules"; then
-        ufw --force delete "$@" >&2 || return 1
+        ufw --force delete "$@" comment "$comment" >&2 || return 1
+        rules=$(LC_ALL=C ufw show added) || return 1
+        ! grep -Fxq "$rule" <<< "$rules" || return 1
     fi
 }
 
@@ -3357,27 +2727,32 @@ remove_owned_ufw_rule() {
 }
 
 restore_bridge_firewall() {
-    local ssh_ports ssh_port
-    if [ -f "$CDN_BRIDGE_DIR/ufw.was-inactive" ]; then
-        ufw disable >&2 && rm -f -- "$CDN_BRIDGE_DIR/ufw.was-inactive" ||
-            cdn_error "Failed to restore the previous UFW status"
-    fi
+    local ssh_ports ssh_port rules
     if [ -f "$CDN_BRIDGE_DIR/ssh-ufw.owned" ]; then
         ssh_ports=$(read_state "$CDN_BRIDGE_DIR/ssh-ufw.owned") || cdn_error "Failed to read the bridge SSH firewall state"
         while IFS= read -r ssh_port; do
             [[ "$ssh_port" =~ ^[0-9]+$ ]] || cdn_error "Invalid port in the bridge SSH firewall state"
-            remove_ufw_rule "ufw allow $ssh_port/tcp comment 'Bridge XHTTP YA CDN SSH'" allow "$ssh_port/tcp" ||
+            remove_ufw_rule 'Bridge XHTTP YA CDN SSH' allow "$ssh_port/tcp" ||
                 cdn_error "Failed to remove the bridge SSH firewall rule"
         done <<< "$ssh_ports"
         rm -f -- "$CDN_BRIDGE_DIR/ssh-ufw.owned" || cdn_error "Failed to clear the bridge SSH firewall state"
     fi
     remove_owned_ufw_rule "$CDN_BRIDGE_DIR/panel-ufw.owned" \
-        "ufw allow from $PANEL_IP to any port 2222 proto tcp comment 'Bridge XHTTP YA CDN panel'" \
+        'Bridge XHTTP YA CDN panel' \
         allow from "$PANEL_IP" to any port 2222 proto tcp ||
         cdn_error "Failed to remove the bridge management firewall rule"
     remove_owned_ufw_rule "$CDN_BRIDGE_DIR/https-ufw.owned" \
-        "ufw allow 443/tcp comment 'HTTPS'" allow 443/tcp ||
+        'HTTPS' allow 443/tcp ||
         cdn_error "Failed to remove the HTTPS firewall rule"
+    if [ -f "$CDN_BRIDGE_DIR/ufw.was-inactive" ]; then
+        rules=$(LC_ALL=C ufw show added) || cdn_error "Failed to check the remaining UFW rules"
+        if grep -q '^ufw ' <<< "$rules" || ! can_configure_ufw ''; then
+            echo -e "${YELLOW}  ${WARNING}${NC} Existing UFW rules or settings kept in effect"
+        else
+            ufw disable >&2 || cdn_error "Failed to restore the previous UFW status"
+        fi
+        rm -f -- "$CDN_BRIDGE_DIR/ufw.was-inactive" || cdn_error "Failed to clear the saved UFW status"
+    fi
 }
 
 verify_configured_bridge_hosts() {
@@ -3453,9 +2828,11 @@ remove_bridge_services() {
     fi
     echo -e "${CYAN}${INFO}${NC} Cleaning up files..."
     echo -e "${GRAY}  ${ARROW}${NC} Removing bridge files"
+    verify_legacy_bridge_services || cdn_error "Legacy bridge services or configuration changed during removal. Check /opt/remnanode"
     if [ -f "$CDN_BRIDGE_DIR/containers.owned" ]; then
         if [ -f /opt/remnanode/docker-compose.yml ]; then
-            (cd /opt/remnanode && docker compose down) >&2 || cdn_error "Failed to remove bridge containers"
+            (cd /opt/remnanode && docker compose -p remnanode -f docker-compose.yml down) >&2 ||
+                cdn_error "Failed to remove bridge containers"
         fi
         rm -f -- /opt/remnanode/docker-compose.yml "$BRIDGE_NGINX_CONF" "$BRIDGE_NGINX_CONF.tmp" /opt/remnanode/.env-node ||
             cdn_error "Failed to remove bridge files"
@@ -3557,17 +2934,6 @@ finish_interrupted_bridge_removal() {
     echo
 }
 
-setup_cdn_bridge() {
-    echo
-    echo -e "${PURPLE}=============${NC}"
-    echo -e "${WHITE}Bridge Setup${NC}"
-    echo -e "${PURPLE}=============${NC}"
-    echo
-
-    input_bridge_settings "$1"
-    install_cdn_bridge
-}
-
 check_cdn_bridge_state() {
     local remaining_state
 
@@ -3582,15 +2948,8 @@ check_cdn_bridge_state() {
 
 run_cdn_bridge() {
     local mode="$1"
-    local attach="${2:-false}"
     local CDN_RUN_PID="$BASHPID"
-    if [ "$attach" = true ]; then
-        detect_bridge_state
-        if [ "$BRIDGE_STATE" != installed ] || [ ! -f "$NODES_FILE" ] ||
-            [ -e "$STATE_FILE" ] || [ -e "$PENDING_NODES" ]; then
-            error "Finish the Standard bridge operation before adding a Yandex CDN node"
-        fi
-    elif ! is_shared_cdn_frontend &&
+    if ! is_shared_cdn_frontend &&
         { [ -e "$STATE_FILE" ] || [ -e "$NODES_FILE" ] || [ -e "$PENDING_NODES" ]; }; then
         error "Standalone Yandex CDN and HAProxy state both exist. Check the bridge setup"
     fi
@@ -3610,27 +2969,17 @@ run_cdn_bridge() {
             finish_interrupted_bridge_removal
             return
         fi
-        check_cdn_bridge_state
-        [ "$mode" = setup ] || cdn_error "Bridge configuration not found"
-    else
-        [ "$mode" != setup ] || cdn_error "The Yandex CDN bridge is already configured"
+        cdn_error "Bridge configuration not found"
     fi
 
     prepare_error_log
+    verify_legacy_bridge_services || cdn_error "Cannot verify ownership of the legacy bridge services or configuration. Check /opt/remnanode"
     restore_bridge_nginx || cdn_error "Failed to restore the previous Nginx configuration"
     trap 'finish_bridge_run "$?"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
     case "$mode" in
-        setup)
-            setup_cdn_bridge "$attach"
-            return
-            ;;
-        add)
-            add_cdn_node
-            return
-            ;;
         remove-node)
             remove_cdn_node
             return
@@ -3655,7 +3004,6 @@ run_cdn_bridge() {
         cdn_error "Bridge removal is pending. Please enter 3 or 4"
     fi
     case "$choice" in
-        1) add_cdn_node ;;
         2) remove_cdn_node ;;
         3)
             load_cdn_credentials
@@ -3682,6 +3030,283 @@ run_cdn_bridge() {
             cdn_error "Invalid option. Please select an option from the menu."
             ;;
     esac
+}
+
+#=======================
+# YANDEX CDN TCP ROUTES
+#=======================
+
+check_cdn_relay_exit_path() {
+    local origin_sni="$1"
+    if [ -z "$BRIDGE_IP" ]; then
+        get_bridge_ip true
+    fi
+    echo -e "${GRAY}  ${ARROW}${NC} Checking the XHTTP path to the exit node"
+    probe_cdn_xhttp "$origin_sni" "$NODE_IP" || error "The exit node did not respond to the XHTTP path check"
+}
+
+read_cdn_relay_phase() {
+    local origin_sni="$1"
+    local file="$CDN_RELAY_PHASE_DIR/${origin_sni,,}"
+    local phase
+
+    [ ! -L "$CDN_RELAY_PHASE_DIR" ] || return 1
+    if [ ! -e "$file" ] && [ ! -L "$file" ]; then
+        printf '%s\n' switching
+        return
+    fi
+    [ -f "$file" ] && [ ! -L "$file" ] && read -r phase < "$file" || return 1
+    case "$phase" in
+        prepared|switching|origin-ready|active|restoring) printf '%s\n' "$phase" ;;
+        *) return 1 ;;
+    esac
+}
+
+save_cdn_relay_phase() {
+    local origin_sni="$1"
+    local phase="$2"
+    local file="$CDN_RELAY_PHASE_DIR/${origin_sni,,}"
+    local candidate
+
+    [ ! -L "$CDN_RELAY_PHASE_DIR" ] && mkdir -p -- "$CDN_RELAY_PHASE_DIR" || error "Invalid Yandex CDN route state directory"
+    candidate=$(mktemp "$CDN_RELAY_PHASE_DIR/.phase.XXXXXX") || error "Failed to create Yandex CDN route state"
+    if ! printf '%s\n' "$phase" > "$candidate" || ! mv -fT -- "$candidate" "$file"; then
+        rm -f -- "$candidate"
+        error "Failed to save Yandex CDN route state"
+    fi
+}
+
+confirm_cdn_relay_origin() {
+    local origin_sni="$1"
+    local origin_ip="$2"
+    local confirm
+
+    echo -e "${CYAN}Wait 15 minutes after saving the origin change. Verify that Yandex CDN uses $origin_ip.${NC}"
+    echo -e "${CYAN}Test an authenticated XHTTP client through $origin_sni.${NC}"
+    echo
+    read_input confirm "Has the origin change propagated, and does the client work? (y/n): " "$YELLOW"
+    echo
+    [[ "$confirm" = y || "$confirm" = Y ]]
+}
+
+setup_cdn_relay() {
+    local setup="${1:-false}"
+    local origin_sni domain node_ip bridge_ip existing=false conflicting_sni=
+    local record records="" phase confirm
+
+    echo
+    echo -e "${PURPLE}===================${NC}"
+    echo -e "${WHITE}Add Yandex CDN Node${NC}"
+    echo -e "${PURPLE}===================${NC}"
+    echo
+
+    if [ "$setup" = false ]; then
+        recover_pending_nodes
+    fi
+    input_node_domain
+    input_node_ip
+    origin_sni="cdn.$NODE_DOMAIN"
+    validate_domain "$origin_sni" || { echo; error "Invalid Yandex CDN origin domain"; }
+    BRIDGE_IP=
+    if [ "$setup" = false ] || { command -v curl >/dev/null 2>&1 && [ -s /etc/ssl/certs/ca-certificates.crt ]; }; then
+        get_bridge_ip
+    fi
+
+    if [ -f "$NODES_FILE" ]; then
+        records=$(cat "$NODES_FILE") || error "Failed to read node records"
+        while IFS=: read -r domain node_ip bridge_ip _ || [ -n "$domain" ]; do
+            if [[ "$domain" != @cdn.* && "$node_ip" = "$NODE_IP" ]]; then
+                conflicting_sni=$domain
+            fi
+            [[ "${domain,,}" = "${origin_sni,,}" || "${domain,,}" = "@${origin_sni,,}" ]] || continue
+            if [[ "$domain" != @cdn.* || "$node_ip" != "$NODE_IP" || "$bridge_ip" != "$BRIDGE_IP" ]]; then
+                echo
+                error "The SNI $origin_sni is already used by another bridge route"
+            fi
+            existing=true
+        done < "$NODES_FILE"
+        if [[ "$existing" = false && -n "$conflicting_sni" ]]; then
+            echo
+            error "Node IP $NODE_IP is already configured for $conflicting_sni"
+        fi
+    fi
+
+    if [ "$setup" = true ]; then
+        detect_bridge_state
+        [[ "$BRIDGE_STATE" = absent || "$BRIDGE_STATE" = installing-cdn ]] || error "Bridge setup state changed"
+        if [ "$BRIDGE_STATE" = absent ]; then
+            check_bridge_https_port
+        fi
+        echo
+        echo -e "${GREEN}Installing packages${NC}"
+        echo -e "${GREEN}===================${NC}"
+        echo
+        ensure_dns
+        echo
+        install_system_packages "$origin_sni"
+    fi
+
+    echo
+    echo -e "${GREEN}Configuring bridge${NC}"
+    echo -e "${GREEN}==================${NC}"
+    echo
+    echo -e "${CYAN}${INFO}${NC} Adding Yandex CDN route..."
+    if [ "$setup" = false ]; then
+        check_cdn_relay_exit_path "$origin_sni"
+    fi
+    record="@$origin_sni:$NODE_IP:$BRIDGE_IP"
+    if [ "$existing" = true ]; then
+        echo -e "${GRAY}  ${ARROW}${NC} Route already configured, reloading HAProxy"
+        reload_haproxy || error "Failed to reload HAProxy"
+    else
+        if [ -e "$PENDING_NODES" ]; then
+            [ "$(cat "$PENDING_NODES")" = "$record" ] || error "Retry setup with the pending Yandex CDN node"
+        else
+            save_cdn_relay_phase "$origin_sni" prepared
+            stage_nodes "${records:+$records$'\n'}$record"
+        fi
+        publish_nodes "$setup"
+    fi
+    echo -e "${GRAY}  ${ARROW}${NC} Checking the XHTTP path through HAProxy"
+    probe_cdn_xhttp "$origin_sni" 127.0.0.1 || error "The HAProxy route did not respond to the XHTTP path check"
+    rm -f -- "$STATE_FILE" || error "Failed to clear bridge setup state"
+    echo -e "${GREEN}${CHECK}${NC} HAProxy route ready"
+    echo
+
+    phase=$(read_cdn_relay_phase "$origin_sni") || error "Invalid Yandex CDN route state"
+    if [ "$phase" = restoring ]; then
+        echo -e "${YELLOW}${WARNING}${NC} Removal was interrupted. Verify the bridge origin before restricting node access again."
+        echo
+    fi
+    if [[ "$phase" = prepared || "$phase" = switching || "$phase" = restoring ]]; then
+        save_cdn_relay_phase "$origin_sni" switching
+        echo -e "${YELLOW}${WARNING}${NC} Action required"
+        echo
+        echo -e "${CYAN}In Yandex CDN, set the origin for $origin_sni to $BRIDGE_IP using HTTPS and origin SNI $origin_sni.${NC}"
+        echo
+        confirm_cdn_relay_origin "$origin_sni" "$BRIDGE_IP" ||
+            error "CDN origin verification is pending. Run Add node to continue"
+        save_cdn_relay_phase "$origin_sni" origin-ready
+        phase=origin-ready
+    fi
+
+    if [ "$phase" = origin-ready ]; then
+        echo -e "${YELLOW}${WARNING}${NC} Action required"
+        echo
+        print_node_command "$NODE_DOMAIN" "$NODE_IP" "$BRIDGE_IP"
+        echo
+        read_input confirm "Is the node configured, and does the authenticated CDN client work? (y/n): " "$YELLOW"
+        echo
+        [[ "$confirm" = y || "$confirm" = Y ]] || error "CDN setup is pending. Run Add node to continue"
+
+        echo -e "${CYAN}${INFO}${NC} Checking the configured route..."
+        echo -e "${GRAY}  ${ARROW}${NC} Checking the XHTTP path through HAProxy"
+        probe_cdn_xhttp "$origin_sni" 127.0.0.1 || error "The configured exit did not respond through HAProxy"
+        save_cdn_relay_phase "$origin_sni" active
+        echo -e "${GREEN}${CHECK}${NC} HAProxy path verified"
+        echo
+    fi
+
+    echo -e "${PURPLE}=====================${NC}"
+    echo -e "${GREEN}${CHECK}${NC} Yandex CDN node added"
+    echo -e "${PURPLE}=====================${NC}"
+    echo
+}
+
+confirm_cdn_relay_removal() {
+    local origin_sni="$1"
+    local node_ip="$2"
+    local phase confirm
+
+    phase=$(read_cdn_relay_phase "$origin_sni") || error "Invalid Yandex CDN route state"
+    [ "$phase" != prepared ] || return 0
+
+    save_cdn_relay_phase "$origin_sni" restoring
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
+    echo
+    print_node_command "${origin_sni#cdn.}" "$node_ip"
+    echo
+    read_input confirm "Is the original node configuration restored? (y/n): " "$YELLOW"
+    echo
+    if [[ "$confirm" != y && "$confirm" != Y ]]; then
+        echo -e "${YELLOW}${WARNING}${NC} Node restoration is pending. The HAProxy route is still configured."
+        echo
+        return 1
+    fi
+
+    echo -e "${CYAN}${INFO}${NC} Checking the direct XHTTP path..."
+    echo -e "${GRAY}  ${ARROW}${NC} Connecting to $origin_sni at $node_ip"
+    probe_cdn_xhttp "$origin_sni" "$node_ip" || error "The direct origin did not respond to the XHTTP path check"
+    echo -e "${GREEN}${CHECK}${NC} Direct XHTTP path verified"
+    echo
+
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
+    echo
+    echo -e "${CYAN}Change the Yandex CDN origin IP for $origin_sni to $node_ip.${NC}"
+    echo
+    if ! confirm_cdn_relay_origin "$origin_sni" "$node_ip"; then
+        echo -e "${YELLOW}${WARNING}${NC} Direct origin verification is pending. The HAProxy route is still configured."
+        echo
+        return 1
+    fi
+}
+
+remove_cdn_relay_node() {
+    local domain node_ip selection count
+    local records confirm removal_message
+    local -a nodes=()
+
+    echo
+    echo -e "${PURPLE}======================${NC}"
+    echo -e "${WHITE}Remove Yandex CDN Node${NC}"
+    echo -e "${PURPLE}======================${NC}"
+    echo
+    recover_pending_nodes
+    has_bridge_nodes cdn || error "No Yandex CDN nodes configured"
+
+    echo -e "${CYAN}Configured nodes:${NC}"
+    echo
+    while IFS=: read -r domain node_ip _ || [ -n "$domain" ]; do
+        [[ "$domain" = @cdn.* ]] || continue
+        domain=${domain#@}
+        nodes+=("$domain:$node_ip")
+        echo -e "${WHITE}${#nodes[@]}.${NC} $domain ${ARROW} $node_ip"
+    done < "$NODES_FILE"
+    echo
+    count="${#nodes[@]}"
+    read_input selection "Select node to remove (1-$count): "
+    echo
+    [[ "$selection" =~ ^[1-9][0-9]*$ ]] && [ "${#selection}" -le "${#count}" ] &&
+        [ "$selection" -le "$count" ] || error "Invalid selection"
+    IFS=: read -r domain node_ip <<< "${nodes[$((selection - 1))]}"
+    records=$(awk -F: -v domain="@$domain" '$1 != domain' "$NODES_FILE") || error "Failed to prepare node removal"
+    removal_message="This will remove the bridge route for $domain ($node_ip)."
+    if [ -z "$records" ]; then
+        removal_message="Removing $domain ($node_ip) will remove the bridge and purge HAProxy."
+    fi
+    echo -e "${YELLOW}${WARNING}${NC} $removal_message"
+    echo
+    read_input confirm "Are you sure? (y/n): " "$YELLOW"
+    echo
+    if [[ "$confirm" != y && "$confirm" != Y ]]; then
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
+        echo
+        return 0
+    fi
+    confirm_cdn_relay_removal "$domain" "$node_ip" || return 0
+
+    if [ -z "$records" ]; then
+        _remove_bridge_services
+        return
+    fi
+
+    echo -e "${CYAN}${INFO}${NC} Removing Yandex CDN route..."
+    echo -e "${GRAY}  ${ARROW}${NC} Preparing the remaining routes"
+    stage_nodes "$records"
+    publish_nodes
+    rm -f -- "$CDN_RELAY_PHASE_DIR/${domain,,}" || error "Failed to clear Yandex CDN route state"
+    echo -e "${GREEN}${CHECK}${NC} Yandex CDN node removed"
+    echo
 }
 
 #==========================
@@ -3734,15 +3359,457 @@ remove_all_bridge_nodes() {
     remove_bridge
 }
 
+#=========================
+# CDN EXIT NODE FUNCTIONS
+#=========================
+
+CDN_EXIT_DIR="/opt/remnanode"
+CDN_EXIT_STATE_DIR="$CDN_EXIT_DIR/.bridge-xhttp-ya-cdn-edit"
+CDN_EXIT_NGINX_CONF="$CDN_EXIT_DIR/nginx.conf"
+CDN_EXIT_ERROR_LOG="$CDN_EXIT_DIR/bridge-xhttp-ya-cdn-errors.log"
+
+cdn_exit_error() {
+    local message="$1"
+    if [ -n "${CDN_EXIT_COMMAND_LOG:-}" ] &&
+        { printf '%s\n' "$message"; cat "$CDN_EXIT_COMMAND_LOG"; } > "$CDN_EXIT_ERROR_LOG"; then
+        message="$message. See $CDN_EXIT_ERROR_LOG"
+    fi
+    echo -e "${RED}${CROSS}${NC} $message"
+    echo
+    exit 1
+}
+
+check_cdn_exit_node() {
+    cd "$CDN_EXIT_DIR" 2>/dev/null || cdn_exit_error "Remnawave node directory not found"
+    local node_file="$CDN_EXIT_DIR/rm-node-config.env"
+    [ -s "$node_file" ] && [ ! -L "$node_file" ] && source "$node_file" ||
+        cdn_exit_error "Expected a node installed by xhttp-ya-cdn-node.sh"
+    [ "$INSTALL_STAGE" = complete ] && validate_cdn_domain "$SELFSTEAL_DOMAIN" &&
+        [ "$CDN_DOMAIN" = "cdn.$SELFSTEAL_DOMAIN" ] &&
+        [[ "$XHTTP_INBOUND_PORT" =~ ^[1-9][0-9]{4}$ ]] && [ "$XHTTP_INBOUND_PORT" -le 65535 ] ||
+        cdn_exit_error "Complete Yandex CDN setup on this node first"
+
+    CDN_EXIT_COMMAND_LOG=$(mktemp "$CDN_EXIT_DIR/.bridge-xhttp-ya-cdn-command-output.XXXXXX" 2>/dev/null) ||
+        cdn_exit_error "Failed to create the command log"
+    trap 'rm -f -- "$CDN_EXIT_COMMAND_LOG"' EXIT
+    exec 2>"$CDN_EXIT_COMMAND_LOG"
+
+    exec 9>"$CDN_EXIT_DIR/.bridge-xhttp-ya-cdn-edit.lock" || cdn_exit_error "Failed to open the node lock file"
+    flock -n 9 || cdn_exit_error "Another node operation is running"
+}
+
+is_cdn_exit_nginx_running() {
+    local running_services
+    running_services=$(docker compose ps --status running --services) || cdn_exit_error "Failed to check the Nginx service"
+    grep -Fxq remnawave-nginx <<< "$running_services"
+}
+
+generate_cdn_exit_nginx() {
+    local bridge_ip="$1"
+    awk -v ip="$bridge_ip" -v port="$XHTTP_INBOUND_PORT" '
+        { print }
+        $0 == "    location /api/v1/stream {" {
+            locations++
+            in_location=1
+            if (ip != "") {
+                print "        allow " ip ";"
+                print "        deny all;"
+                print ""
+            }
+            next
+        }
+        $0 == "    }" { in_location=0 }
+        in_location && $0 == "        proxy_pass http://127.0.0.1:" port ";" { upstream++ }
+        /^[[:space:]]*(allow|deny)[[:space:]]/ { conflict=1 }
+        END { if (locations != 1 || upstream != 1 || conflict) exit 1 }
+    ' "$CDN_EXIT_NGINX_CONF"
+}
+
+remove_cdn_exit_saved_state() {
+    local dir="$1"
+    rm -f -- "$dir/configured" "$dir/domain" "$dir/bridge-ip" "$dir/nginx-write-pending" \
+        "$dir/nginx.before" "$dir/nginx.after" "$dir/ufw.before" "$dir/ufw.status.before" \
+        "$dir/ufw-unchanged" "$dir/errors.log" &&
+        rmdir -- "$dir"
+}
+
+remove_cdn_exit_restored_state() {
+    local cleanup_dir
+    cleanup_dir=$(mktemp -d "$CDN_EXIT_STATE_DIR.restored.XXXXXX") || return 1
+
+    if ! mv -T -- "$CDN_EXIT_STATE_DIR" "$cleanup_dir/state"; then
+        rmdir -- "$cleanup_dir"
+        return 1
+    fi
+
+    if ! remove_cdn_exit_saved_state "$cleanup_dir/state" || ! rmdir -- "$cleanup_dir"; then
+        printf 'Restored state cleanup remains in %s\n' "$cleanup_dir" >&2
+        return 1
+    fi
+}
+
+save_cdn_exit_backup() {
+    local domain="$1"
+    local bridge_ip="$2"
+    local rules="$3"
+    local ufw_status="$4"
+    local staging_dir
+
+    staging_dir=$(mktemp -d "$CDN_EXIT_STATE_DIR.tmp.XXXXXX") || cdn_exit_error "Failed to create a temporary backup directory"
+    if cp -p "$CDN_EXIT_NGINX_CONF" "$staging_dir/nginx.before" &&
+        printf '%s\n' "$domain" > "$staging_dir/domain" &&
+        printf '%s\n' "$bridge_ip" > "$staging_dir/bridge-ip" &&
+        generate_cdn_exit_nginx "$bridge_ip" > "$staging_dir/nginx.after"; then
+        if [ -n "$ufw_status" ]; then
+            printf '%s\n' "$rules" > "$staging_dir/ufw.before" &&
+                printf '%s\n' "$ufw_status" > "$staging_dir/ufw.status.before" &&
+                mv -T -- "$staging_dir" "$CDN_EXIT_STATE_DIR" && return 0
+        elif touch "$staging_dir/ufw-unchanged" && mv -T -- "$staging_dir" "$CDN_EXIT_STATE_DIR"; then
+            return 0
+        fi
+    fi
+    remove_cdn_exit_saved_state "$staging_dir" || cdn_exit_error "Failed to clean up the temporary backup directory"
+    cdn_exit_error "Failed to save node configuration"
+}
+
+write_cdn_exit_nginx() {
+    local config="$1"
+    touch "$CDN_EXIT_STATE_DIR/nginx-write-pending" && cat "$config" > "$CDN_EXIT_NGINX_CONF"
+}
+
+wait_for_cdn_exit_https() {
+    local attempt listening
+
+    for ((attempt=1; attempt<=10; attempt++)); do
+        listening=$(ss -H -ltnp 'sport = :443') || return 1
+        if [[ "$listening" == *'"nginx"'* ]]; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+check_cdn_exit_listener() {
+    local listeners
+    listeners=$(ss -H -ltn "sport = :$XHTTP_INBOUND_PORT") || cdn_exit_error "Failed to check the XHTTP port"
+    [[ "$listeners" == *"127.0.0.1:$XHTTP_INBOUND_PORT "* ]] || cdn_exit_error "Xray must listen on 127.0.0.1:$XHTTP_INBOUND_PORT"
+}
+
+verify_original_cdn_exit_nginx() {
+    [ -s "$CDN_EXIT_NGINX_CONF" ] && [ -r "$CDN_EXIT_NGINX_CONF" ] &&
+        grep -Fxq "    server_name $SELFSTEAL_DOMAIN $CDN_DOMAIN;" "$CDN_EXIT_NGINX_CONF" &&
+        grep -Fxq '    listen 443 ssl default_server;' "$CDN_EXIT_NGINX_CONF" &&
+        generate_cdn_exit_nginx '' > /dev/null
+}
+
+can_manage_cdn_exit_ufw() {
+    local rules="$1"
+    local status="$2"
+    local https_rule="ufw allow 443/tcp comment '$HTTPS_UFW_LABEL'"
+    local ipv6 legacy=false
+
+    [[ "$HTTPS_UFW_LABEL" =~ ^XHTTP-YA-[0-9a-f]{16}$ ]] || return 1
+    [ -n "$status" ] || legacy=true
+    awk -v https_rule="$https_rule" -v panel_ip="$PANEL_IP" -v legacy="$legacy" '
+        $0 == "ufw allow from " panel_ip " to any port 2222" ||
+            index($0, "ufw allow from " panel_ip " to any port 2222 comment ") == 1 { next }
+        legacy == "true" && /^ufw allow (proto (tcp|udp) )?from [0-9.]+(\/[0-9]+)? to any port [1-9][0-9]*( proto (tcp|udp))?( comment .+)?$/ {
+            source_ip = ($3 == "proto" ? $6 : $4)
+            port = ($3 == "proto" ? $10 : $8)
+            if ($3 == "proto" && $11 == "proto") exit 1
+            if (split(source_ip, address, "/") == 2 && address[2]+0 > 32) exit 1
+            if (split(address[1], octets, "[.]") != 4) exit 1
+            for (i=1; i<=4; i++) {
+                if (octets[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || octets[i]+0 > 255) exit 1
+            }
+            if (port+0 == 443 || port+0 > 65535) exit 1
+            next
+        }
+        legacy == "true" && /^ufw allow [1-9][0-9]*(\/tcp)?( comment .+)?$/ {
+            if ($3+0 > 65535 || seen[$3+0]++) exit 1
+            if ($3+0 == 443) last=$0
+            next
+        }
+        legacy == "false" && /^ufw allow [0-9]+\/tcp( comment .+)?$/ { if (seen[$3]++) exit 1; last=$0; next }
+        /^ufw / { exit 1 }
+        END { if (last != https_rule) exit 1 }
+    ' <<< "$rules" || return 1
+    [ -n "$status" ] || return 0
+    [[ "$status" = 'Status: active'* ]] || return 1
+    ipv6=$(sed -n 's/^IPV6=\(yes\|no\)$/\1/p' /etc/default/ufw) || return 1
+    [[ "$ipv6" = yes || "$ipv6" = no ]] || return 1
+    awk -v ipv6="$ipv6" -v label="$HTTPS_UFW_LABEL" -v panel_ip="$PANEL_IP" '
+        /^\[[[:space:]]*[0-9]+\]/ {
+            sub(/^\[[[:space:]]*[0-9]+\][[:space:]]*/, "")
+            gsub(/[[:space:]]+/, " ")
+            if ($1 == "2222" && $2 == "ALLOW" && $3 == "IN" && $4 == panel_ip) next
+            if ($2 == "(v6)" || $0 ~ /Anywhere \(v6\)( |$)/) last6=$0
+            else last4=$0
+        }
+        END {
+            exit !(last4 == "443/tcp ALLOW IN Anywhere # " label &&
+                (ipv6 == "no" ? last6 == "" : last6 == "443/tcp (v6) ALLOW IN Anywhere (v6) # " label))
+        }
+    ' <<< "$status"
+}
+
+#==========================
+# CDN EXIT NODE OPERATIONS
+#==========================
+
+configure_cdn_exit_node() {
+    local domain="$1"
+    local bridge_ip="$2"
+    local rules listeners ufw_status=
+
+    [ -s "$CDN_EXIT_NGINX_CONF" ] || cdn_exit_error "Nginx configuration not found"
+    is_cdn_exit_nginx_running || cdn_exit_error "The remnawave-nginx service must be running"
+    [ ! -L "$CDN_EXIT_STATE_DIR" ] || cdn_exit_error "Invalid node backup directory"
+
+    echo
+    echo -e "${PURPLE}================${NC}"
+    echo -e "${WHITE}Configure XHTTP${NC}"
+    echo -e "${PURPLE}================${NC}"
+    echo
+
+    validate_cdn_domain "$domain" || cdn_exit_error "Invalid node domain"
+    validate_cdn_ip "$bridge_ip" || cdn_exit_error "Invalid bridge IP"
+    [ "$domain" = "$SELFSTEAL_DOMAIN" ] || cdn_exit_error "The domain does not match this CDN node"
+    echo -e "${GREEN}Configuring node${NC}"
+    echo -e "${GREEN}================${NC}"
+    echo
+
+    if [ -f "$CDN_EXIT_STATE_DIR/configured" ]; then
+        echo -e "${CYAN}${INFO}${NC} Checking XHTTP configuration..."
+        echo -e "${GRAY}  ${ARROW}${NC} Comparing the saved node configuration"
+        [ "$(cat "$CDN_EXIT_STATE_DIR/domain")" = "$domain" ] &&
+            [ "$(cat "$CDN_EXIT_STATE_DIR/bridge-ip")" = "$bridge_ip" ] &&
+            cmp -s "$CDN_EXIT_NGINX_CONF" "$CDN_EXIT_STATE_DIR/nginx.after" ||
+            cdn_exit_error "Existing XHTTP configuration differs. Restore it first."
+        echo -e "${GRAY}  ${ARROW}${NC} Checking the firewall and port 443"
+        if [ ! -f "$CDN_EXIT_STATE_DIR/ufw-unchanged" ]; then
+            rules=$(LC_ALL=C ufw show added) || cdn_exit_error "Failed to read UFW rules"
+            grep -Fxq "ufw allow from $bridge_ip to any port 443 proto tcp comment 'Bridge XHTTP YA CDN'" <<< "$rules" ||
+                cdn_exit_error "The bridge firewall rule is missing"
+            if grep -Fxq "ufw allow 443/tcp comment '$HTTPS_UFW_LABEL'" <<< "$rules"; then
+                cdn_exit_error "The original HTTPS firewall rule is still present"
+            fi
+        fi
+        listeners=$(ss -H -ltnp 'sport = :443') || cdn_exit_error "Failed to check port 443"
+        [[ "$listeners" == *'"nginx"'* ]] || cdn_exit_error "Nginx is not listening on port 443"
+        check_cdn_exit_listener
+        echo -e "${GREEN}${CHECK}${NC} XHTTP configuration already applied"
+        echo
+        return 0
+    fi
+    [ ! -e "$CDN_EXIT_STATE_DIR" ] && [ ! -L "$CDN_EXIT_STATE_DIR" ] ||
+        cdn_exit_error "An unfinished configuration exists. Run bridge.sh restore first."
+
+    check_cdn_exit_listener
+    wait_for_cdn_exit_https || cdn_exit_error "Nginx must listen on port 443"
+    verify_original_cdn_exit_nginx && docker compose exec -T remnawave-nginx nginx -t >&2 ||
+        cdn_exit_error "Cannot verify the original Nginx configuration"
+    if ! rules=$(LC_ALL=C ufw show added) || ! ufw_status=$(LC_ALL=C ufw status numbered) ||
+        ! can_manage_cdn_exit_ufw "$rules" "$ufw_status"; then
+        ufw_status=
+    fi
+
+    echo -e "${CYAN}${INFO}${NC} Configuring XHTTP on the node..."
+    echo -e "${GRAY}  ${ARROW}${NC} Saving node configuration"
+    save_cdn_exit_backup "$domain" "$bridge_ip" "$rules" "$ufw_status"
+
+    if [ -n "$ufw_status" ]; then
+        echo -e "${GRAY}  ${ARROW}${NC} Restricting port 443 to the bridge"
+        [ "$(LC_ALL=C ufw show added)" = "$rules" ] &&
+            [ "$(LC_ALL=C ufw status numbered)" = "$ufw_status" ] &&
+            ufw allow from "$bridge_ip" to any port 443 proto tcp comment 'Bridge XHTTP YA CDN' >&2 &&
+            rules=$(LC_ALL=C ufw show added) &&
+            grep -Fxq "ufw allow from $bridge_ip to any port 443 proto tcp comment 'Bridge XHTTP YA CDN'" <<< "$rules" &&
+            remove_ufw_rule "$HTTPS_UFW_LABEL" allow 443/tcp ||
+            cdn_exit_error "Failed to update UFW. Run bridge.sh restore to return to the previous configuration"
+    else
+        echo -e "${YELLOW}  ${WARNING}${NC} Existing firewall policy kept. Nginx will restrict the XHTTP path to the bridge."
+    fi
+
+    echo -e "${GRAY}  ${ARROW}${NC} Applying Nginx configuration"
+    write_cdn_exit_nginx "$CDN_EXIT_STATE_DIR/nginx.after" &&
+        reload_cdn_nginx "$CDN_EXIT_DIR" &&
+        wait_for_cdn_exit_https ||
+        cdn_exit_error "Failed to activate XHTTP. Run bridge.sh restore to return to the previous configuration"
+    rm -f -- "$CDN_EXIT_STATE_DIR/nginx-write-pending" && touch "$CDN_EXIT_STATE_DIR/configured" ||
+        cdn_exit_error "Failed to record node configuration"
+    echo -e "${GREEN}${CHECK}${NC} XHTTP configured"
+
+    echo
+    echo -e "${PURPLE}=========================${NC}"
+    echo -e "${GREEN}${CHECK}${NC} Configuration complete"
+    echo -e "${PURPLE}=========================${NC}"
+    echo
+}
+
+restore_cdn_exit_node() {
+    local https_rule="ufw allow 443/tcp comment '$HTTPS_UFW_LABEL'"
+    local confirm bridge_ip bridge_rule rules
+    local saved_rules saved_status ufw_status saved_other_rules other_rules
+    local restore_ufw=false
+    local interrupted_write=false
+    local recovery_file
+
+    echo
+    echo -e "${PURPLE}===========================${NC}"
+    echo -e "${WHITE}Restore Node Configuration${NC}"
+    echo -e "${PURPLE}===========================${NC}"
+    echo
+
+    if [ -L "$CDN_EXIT_STATE_DIR" ] || { [ -e "$CDN_EXIT_STATE_DIR" ] && [ ! -d "$CDN_EXIT_STATE_DIR" ]; }; then
+        cdn_exit_error "Invalid node backup directory. Review $CDN_EXIT_STATE_DIR"
+    fi
+
+    if [ ! -e "$CDN_EXIT_STATE_DIR" ]; then
+        echo -e "${CYAN}${INFO}${NC} Checking node configuration..."
+        echo -e "${GRAY}  ${ARROW}${NC} Checking direct HTTPS and the original Nginx configuration"
+        rules=$(LC_ALL=C ufw show added) || cdn_exit_error "Failed to read UFW rules"
+        ! grep -Eq '^ufw allow from [0-9.]+ to any port 443 proto tcp comment '\''Bridge XHTTP YA CDN'\''$' <<< "$rules" &&
+            verify_original_cdn_exit_nginx && is_cdn_exit_nginx_running && wait_for_cdn_exit_https &&
+            docker compose exec -T remnawave-nginx nginx -t >&2 || cdn_exit_error "Cannot verify the original node configuration"
+        echo -e "${GREEN}${CHECK}${NC} Node configuration is already restored"
+        echo
+        return 0
+    fi
+    [ -s "$CDN_EXIT_STATE_DIR/nginx.before" ] && [ -s "$CDN_EXIT_STATE_DIR/nginx.after" ] &&
+        [ "$(cat "$CDN_EXIT_STATE_DIR/domain")" = "$SELFSTEAL_DOMAIN" ] ||
+        cdn_exit_error "Cannot verify the node backup in $CDN_EXIT_STATE_DIR"
+    if [ ! -f "$CDN_EXIT_STATE_DIR/ufw-unchanged" ]; then
+        [[ "$HTTPS_UFW_LABEL" =~ ^XHTTP-YA-[0-9a-f]{16}$ ]] &&
+            saved_rules=$(cat "$CDN_EXIT_STATE_DIR/ufw.before") &&
+            grep -Fxq "$https_rule" <<< "$saved_rules" &&
+            saved_status=$(read_state "$CDN_EXIT_STATE_DIR/ufw.status.before") &&
+            { [ -n "$saved_status" ] || [ ! -e "$CDN_EXIT_STATE_DIR/ufw.status.before" ]; } ||
+            cdn_exit_error "Cannot verify the saved UFW rules in $CDN_EXIT_STATE_DIR"
+    fi
+    [ -f "$CDN_EXIT_NGINX_CONF" ] || cdn_exit_error "Nginx configuration file is missing"
+    bridge_ip=$(cat "$CDN_EXIT_STATE_DIR/bridge-ip")
+    validate_cdn_ip "$bridge_ip" || cdn_exit_error "Invalid bridge IP in the backup"
+    bridge_rule="ufw allow from $bridge_ip to any port 443 proto tcp comment 'Bridge XHTTP YA CDN'"
+    if ! cmp -s "$CDN_EXIT_NGINX_CONF" "$CDN_EXIT_STATE_DIR/nginx.after" &&
+        ! cmp -s "$CDN_EXIT_NGINX_CONF" "$CDN_EXIT_STATE_DIR/nginx.before"; then
+        if [ -s "$CDN_EXIT_NGINX_CONF" ] && [ ! -f "$CDN_EXIT_STATE_DIR/nginx-write-pending" ]; then
+            cdn_exit_error "Nginx configuration changed since setup. Review the backup in $CDN_EXIT_STATE_DIR."
+        fi
+        interrupted_write=true
+    fi
+
+    if [ -f "$CDN_EXIT_STATE_DIR/ufw-unchanged" ]; then
+        echo -e "${YELLOW}${WARNING}${NC} Restoring the previous Nginx configuration"
+    else
+        echo -e "${YELLOW}${WARNING}${NC} Restoring the previous Nginx configuration and direct HTTPS access"
+    fi
+    if [ "$interrupted_write" = true ]; then
+        echo
+        echo -e "${CYAN}The current Nginx file will be saved separately before restoring the backup${NC}"
+    fi
+    echo
+    echo -ne "${YELLOW}Are you sure? (y/n): ${NC}"
+    read -r confirm || confirm=""
+    echo
+    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
+        echo
+        return 0
+    fi
+
+    if [ ! -f "$CDN_EXIT_STATE_DIR/ufw-unchanged" ]; then
+        rules=$(LC_ALL=C ufw show added) && ufw_status=$(LC_ALL=C ufw status numbered) ||
+            cdn_exit_error "Failed to read UFW rules"
+        if [ "$rules" != "$saved_rules" ] || { [ -n "$saved_status" ] && [ "$ufw_status" != "$saved_status" ]; }; then
+            saved_other_rules=$(awk -v https_rule="$https_rule" '/^ufw / && $0 != https_rule' <<< "$saved_rules")
+            other_rules=$(awk -v https_rule="$https_rule" -v bridge_rule="$bridge_rule" '
+                /^ufw / && $0 != https_rule && $0 != bridge_rule' <<< "$rules")
+            if [[ "$ufw_status" != 'Status: active'* ]] || [ "$saved_other_rules" != "$other_rules" ] ||
+                ! can_manage_cdn_exit_ufw "$saved_rules" "$saved_status"; then
+                cdn_exit_error "Cannot safely restore UFW rule order. Review $CDN_EXIT_STATE_DIR/ufw.before before retrying"
+            fi
+            restore_ufw=true
+        fi
+    fi
+
+    echo -e "${GREEN}Restoring node${NC}"
+    echo -e "${GREEN}==============${NC}"
+    echo
+    echo -e "${CYAN}${INFO}${NC} Restoring node configuration..."
+    if [ "$interrupted_write" = true ]; then
+        recovery_file=$(mktemp "$CDN_EXIT_DIR/nginx.conf.interrupted.XXXXXX") || cdn_exit_error "Failed to create a copy of the current Nginx file"
+        echo -e "${GRAY}  ${ARROW}${NC} Saving the current Nginx configuration to $recovery_file"
+        cp -- "$CDN_EXIT_NGINX_CONF" "$recovery_file" || cdn_exit_error "Failed to save the current Nginx configuration"
+    fi
+    echo -e "${GRAY}  ${ARROW}${NC} Restoring and validating Nginx configuration"
+    write_cdn_exit_nginx "$CDN_EXIT_STATE_DIR/nginx.before" || cdn_exit_error "Failed to restore the Nginx configuration file"
+    if is_cdn_exit_nginx_running; then
+        reload_cdn_nginx "$CDN_EXIT_DIR" || cdn_exit_error "Failed to reload Nginx"
+    else
+        echo -e "${GRAY}  ${ARROW}${NC} Starting Nginx"
+        docker compose start remnawave-nginx >&2 &&
+            docker compose exec -T remnawave-nginx nginx -t >&2 ||
+            cdn_exit_error "Failed to start Nginx"
+    fi
+    wait_for_cdn_exit_https || cdn_exit_error "Nginx is not listening on port 443"
+
+    if [ "$restore_ufw" = true ]; then
+        echo -e "${GRAY}  ${ARROW}${NC} Restoring direct HTTPS access"
+        [ "$(LC_ALL=C ufw show added)" = "$rules" ] && [ "$(LC_ALL=C ufw status numbered)" = "$ufw_status" ] ||
+            cdn_exit_error "The UFW rules changed during restoration. Run bridge.sh restore again"
+        ufw allow 443/tcp comment "$HTTPS_UFW_LABEL" >&2 &&
+            remove_ufw_rule 'Bridge XHTTP YA CDN' allow from "$bridge_ip" to any port 443 proto tcp ||
+            cdn_exit_error "Failed to restore direct HTTPS access"
+        local restored_rules restored_status
+        restored_rules=$(LC_ALL=C ufw show added) && restored_status=$(LC_ALL=C ufw status numbered) &&
+            [[ "$restored_status" = 'Status: active'* ]] &&
+            ! grep -Fxq "$bridge_rule" <<< "$restored_rules" &&
+            [ "$(awk -v https_rule="$https_rule" '/^ufw / && $0 != https_rule' <<< "$restored_rules")" = "$saved_other_rules" ] &&
+            can_manage_cdn_exit_ufw "$restored_rules" "${saved_status:+$restored_status}" ||
+            cdn_exit_error "Failed to verify restored UFW rule order. Review $CDN_EXIT_STATE_DIR/ufw.before"
+    fi
+    remove_cdn_exit_restored_state || cdn_exit_error "Failed to remove saved setup state"
+    rm -f -- "$CDN_EXIT_ERROR_LOG" || cdn_exit_error "Failed to remove the node error log"
+    echo -e "${GREEN}${CHECK}${NC} Node configuration restored"
+
+    echo
+    echo -e "${PURPLE}=======================${NC}"
+    echo -e "${GREEN}${CHECK}${NC} Restoration complete"
+    echo -e "${PURPLE}=======================${NC}"
+    echo
+}
+
+run_cdn_exit_node() {
+    local operation="$1"
+    case "$operation:$#" in
+        configure:3)
+            check_cdn_exit_node
+            configure_cdn_exit_node "$2" "$3"
+            ;;
+        restore:1)
+            check_cdn_exit_node
+            restore_cdn_exit_node
+            ;;
+        *)
+            error "Usage: bridge.sh [configure NODE_DOMAIN BRIDGE_IPV4 | restore]"
+            ;;
+    esac
+}
+
 #==================
 # MAIN ENTRY POINT
 #==================
 
 main() {
     check_root
-    [ "$#" -eq 0 ] || error "Usage: bridge.sh"
-
     umask 077
+    if [ "$#" -gt 0 ]; then
+        run_cdn_exit_node "$@"
+        return
+    fi
+
     local lock_fd
     exec {lock_fd}> /run/rm-files-bridge.lock || error "Failed to open bridge lock file"
     flock -n "$lock_fd" || error "Another bridge operation is running"
@@ -3785,28 +3852,31 @@ main() {
                 if [ "$BRIDGE_NODE_TYPE" = standard ]; then
                     add_node
                 elif is_shared_cdn_frontend; then
-                    recover_pending_nodes
-                    (run_cdn_bridge add)
+                    echo
+                    error "Remove the existing Yandex CDN nodes before adding a TCP route"
                 else
-                    (run_cdn_bridge setup true)
+                    setup_cdn_relay
                 fi
                 return "$?"
                 ;;
             installed:2)
                 lock_standard_bridge
-                BRIDGE_NODE_TYPE=standard
-                if is_shared_cdn_frontend; then
-                    if [ -s "$NODES_FILE" ]; then
+                recover_pending_nodes
+                if is_shared_cdn_frontend || has_bridge_nodes cdn; then
+                    if has_bridge_nodes standard; then
                         select_bridge_node_type || return 0
                     else
                         BRIDGE_NODE_TYPE=cdn
                     fi
+                else
+                    BRIDGE_NODE_TYPE=standard
                 fi
-                if [ "$BRIDGE_NODE_TYPE" = cdn ]; then
-                    recover_pending_nodes
+                if [ "$BRIDGE_NODE_TYPE" = standard ]; then
+                    remove_node
+                elif is_shared_cdn_frontend; then
                     (run_cdn_bridge remove-node)
                 else
-                    remove_node
+                    remove_cdn_relay_node
                 fi
                 return "$?"
                 ;;
@@ -3814,7 +3884,7 @@ main() {
                 echo
                 if [ ! -f "$FULL_BRIDGE_REMOVAL_FILE" ]; then
                     local removal_message="This will restore all node hosts in the panel and remove HAProxy."
-                    if is_shared_cdn_frontend; then
+                    if is_shared_cdn_frontend || has_bridge_nodes cdn; then
                         removal_message="This will restore direct access to all nodes and remove the bridge."
                     fi
                     echo -e "${YELLOW}${WARNING}${NC} $removal_message"
@@ -3850,7 +3920,25 @@ main() {
                 lock_standard_bridge
                 setup_standard_bridge
                 ;;
-            installing:2|foreign:2)
+            installing-cdn:1)
+                lock_standard_bridge
+                setup_cdn_relay true
+                ;;
+            installing-cdn:2)
+                echo
+                echo -e "${YELLOW}${WARNING}${NC} This will remove the incomplete Yandex CDN bridge and purge HAProxy."
+                echo
+                read_input confirm "Are you sure? (y/n): " "$YELLOW"
+                echo
+                if [[ "$confirm" != y && "$confirm" != Y ]]; then
+                    echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
+                    echo
+                    return 0
+                fi
+                lock_standard_bridge
+                _remove_bridge_services
+                ;;
+            installing:2|installing-cdn:3|foreign:2)
                 echo
                 echo -e "${YELLOW}${WARNING}${NC} Exiting..."
                 echo
