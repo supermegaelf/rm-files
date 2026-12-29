@@ -25,9 +25,12 @@ CREDS_FILE="${DIR_BRIDGE}rm-bridge-config.env"
 HAPROXY_CONFIG=/etc/haproxy/haproxy.cfg
 STATE_FILE="${DIR_BRIDGE}bridge.state"
 PENDING_NODES="${NODES_FILE}.pending"
+FULL_BRIDGE_REMOVAL_FILE="${DIR_BRIDGE}bridge-removing-all"
 CDN_BRIDGE_DIR="/usr/local/remnawave_xhttp_ya_cdn_bridge"
 CDN_BRIDGE_CONFIG="$CDN_BRIDGE_DIR/bridge.conf"
 CDN_BRIDGE_REMOVAL_FILE="$CDN_BRIDGE_DIR/bridge-removing"
+CDN_SHARED_FRONTEND_FILE="$CDN_BRIDGE_DIR/shared-frontend"
+CDN_LOCAL_HTTPS_PORT=8443
 CDN_RENEWAL_HOOK=/etc/letsencrypt/renewal-hooks/deploy/20-remnawave-xhttp-ya-cdn-bridge
 readonly CDN_BRIDGE_STAGING_PATTERN='(backend-vless|name-suffix|ssh-ufw\.owned|(bridge-node|bridge-profile|backend-user|backend-squad)(\.request)?)\.tmp'
 
@@ -62,7 +65,8 @@ validate_nodes() {
     local file="$1"
     local domain node_ip bridge_ip original_host
     local -A domains=()
-    [ -f "$file" ] && [ ! -L "$file" ] && [ -s "$file" ] || return 1
+    [ -f "$file" ] && [ ! -L "$file" ] || return 1
+    [ -s "$file" ] || { is_shared_cdn_frontend; return; }
     while IFS=: read -r domain node_ip bridge_ip original_host || [ -n "$domain$node_ip$bridge_ip$original_host" ]; do
         validate_domain "$domain" && validate_ip "$node_ip" && validate_ip "$bridge_ip" || return 1
         [ "$node_ip" != "$bridge_ip" ] && [ -z "${domains[${domain,,}]}" ] || return 1
@@ -823,6 +827,7 @@ verify_restored_hosts() {
 generate_haproxy_config() {
     local nodes_file="$1"
     local legacy="${2:-false}"
+    local shared="${3:-false}"
     local node_domain node_ip bridge_ip original_host backend_name
     cat <<'EOF' || return 1
 global
@@ -850,6 +855,9 @@ EOF
         fi
         echo "    use_backend ${backend_name}_backend if { req.ssl_sni -i ${node_domain} }" || return 1
     done < "$nodes_file"
+    if [ "$shared" = true ]; then
+        echo "    default_backend yandex_cdn_backend" || return 1
+    fi
 
     while IFS=: read -r node_domain node_ip bridge_ip original_host || [ -n "$node_domain" ]; do
         backend_name="$node_domain"
@@ -858,11 +866,21 @@ EOF
         fi
         printf '\nbackend %s_backend\n    server node %s:443\n' "$backend_name" "$node_ip" || return 1
     done < "$nodes_file"
+
+    if [ "$shared" = true ]; then
+        printf '\nbackend yandex_cdn_backend\n    timeout tunnel 1h\n    server nginx 127.0.0.1:%s send-proxy-v2\n' \
+            "$CDN_LOCAL_HTTPS_PORT" || return 1
+    fi
 }
 
 is_bridge_configuration() {
     local file="$1"
     validate_nodes "$file" || return 1
+    if is_shared_cdn_frontend &&
+        cmp -s "$HAPROXY_CONFIG" <(generate_haproxy_config "$file" false true); then
+        return 0
+    fi
+    [ -s "$file" ] || return 1
     cmp -s "$HAPROXY_CONFIG" <(generate_haproxy_config "$file") ||
         cmp -s "$HAPROXY_CONFIG" <(generate_haproxy_config "$file" true)
 }
@@ -880,8 +898,8 @@ stage_nodes() {
     local records="$1"
     local candidate
     candidate=$(mktemp "${NODES_FILE}.XXXXXX") || error "Failed to create node records"
-    if ! printf '%s\n' "$records" > "$candidate" || ! validate_nodes "$candidate" ||
-        ! mv -fT -- "$candidate" "$PENDING_NODES"; then
+    if { [ -n "$records" ] && ! printf '%s\n' "$records" > "$candidate"; } ||
+        ! validate_nodes "$candidate" || ! mv -fT -- "$candidate" "$PENDING_NODES"; then
         rm -f -- "$candidate"
         error "Failed to prepare pending node records"
     fi
@@ -890,7 +908,11 @@ stage_nodes() {
 publish_nodes() {
     local setup="${1:-false}"
     local records_file="${2:-$PENDING_NODES}"
+    local shared="${3:-false}"
     local candidate backup validation_output
+    if [ "$#" -lt 3 ] && is_shared_cdn_frontend; then
+        shared=true
+    fi
     validate_nodes "$records_file" || error "Invalid node configuration"
     detect_bridge_state
     [[ "$BRIDGE_STATE" = installed || "$BRIDGE_STATE" = installing ]] ||
@@ -902,7 +924,7 @@ publish_nodes() {
         echo -e "${GRAY}  ${ARROW}${NC} Updating configuration"
     fi
     candidate=$(mktemp "${HAPROXY_CONFIG}.XXXXXX") || error "Failed to create HAProxy configuration"
-    if ! generate_haproxy_config "$records_file" > "$candidate"; then
+    if ! generate_haproxy_config "$records_file" false "$shared" > "$candidate"; then
         rm -f -- "$candidate"
         error "Failed to write HAProxy configuration"
     fi
@@ -1105,6 +1127,11 @@ add_node() {
     input_node_domain
     input_node_ip
     get_bridge_ip
+    local cdn_domain="${NODE_DOMAIN,,}"
+    if [[ "$cdn_domain" = cdn.* ]] && is_shared_cdn_frontend &&
+        [ -f "$CDN_BRIDGE_DIR/nodes/${cdn_domain#cdn.}/route.json" ]; then
+        error "The SNI $NODE_DOMAIN is already used by the Yandex CDN bridge"
+    fi
 
     local domain node_ip bridge_ip existing=false
     while IFS=: read -r domain node_ip bridge_ip _ || [ -n "$domain" ]; do
@@ -1132,7 +1159,7 @@ add_node() {
     if [ "$existing" = false ]; then
         local records
         records=$(cat "$NODES_FILE") || error "Failed to read node records"
-        stage_nodes "$records"$'\n'"$NODE_DOMAIN:$NODE_IP:$BRIDGE_IP"
+        stage_nodes "${records:+$records$'\n'}$NODE_DOMAIN:$NODE_IP:$BRIDGE_IP"
         publish_nodes
     else
         echo -e "${GRAY}  ${ARROW}${NC} Node route already configured"
@@ -1228,6 +1255,7 @@ remove_node() {
     echo
 
     recover_pending_nodes
+    [ -s "$NODES_FILE" ] || return 0
     load_credentials
 
     echo -e "${CYAN}Configured nodes:${NC}"
@@ -1263,7 +1291,9 @@ remove_node() {
     done < "$NODES_FILE"
 
     local removal_target="its bridge route"
-    [ "${#node_domains[@]}" -eq 1 ] && removal_target="the bridge"
+    if [ "${#node_domains[@]}" -eq 1 ] && ! is_shared_cdn_frontend; then
+        removal_target="the bridge"
+    fi
     echo -e "${YELLOW}${WARNING}${NC} This will restore $selected_node ($selected_ip) for direct access and remove $removal_target."
     echo
     local confirm
@@ -1278,7 +1308,7 @@ remove_node() {
     echo -e "${CYAN}${INFO}${NC} Preparing node removal..."
     prepare_host_removal "$selected_node" "$selected_ip" "$selected_bridge"
 
-    if [ "${#node_domains[@]}" -eq 1 ]; then
+    if [ "${#node_domains[@]}" -eq 1 ] && ! is_shared_cdn_frontend; then
         _remove_bridge_services
         return
     fi
@@ -1299,9 +1329,10 @@ remove_node() {
 }
 
 _remove_bridge_services() {
+    local show_completion="${1:-true}"
     detect_bridge_state
     [[ "$BRIDGE_STATE" = installed || "$BRIDGE_STATE" = removing ]] || error "Cannot verify ownership of HAProxy"
-    if [ -f "$NODES_FILE" ]; then
+    if [ -s "$NODES_FILE" ]; then
         verify_restored_hosts
     fi
     save_bridge_state removing
@@ -1329,10 +1360,12 @@ _remove_bridge_services() {
     rm -rf -- "$DIR_BRIDGE" || error "Failed to remove bridge files"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
 
-    echo
-    echo -e "${PURPLE}=================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Bridge removed"
-    echo -e "${PURPLE}=================${NC}"
+    if [ "$show_completion" = true ]; then
+        echo
+        echo -e "${PURPLE}=================${NC}"
+        echo -e "${GREEN}${CHECK}${NC} Bridge removed"
+        echo -e "${PURPLE}=================${NC}"
+    fi
     echo
 }
 
@@ -1376,9 +1409,21 @@ lock_cdn_bridge() {
     flock -n "$legacy_lock_fd" || error "Another bridge operation is running"
 }
 
-lock_legacy_cdn_bridge() {
+has_cdn_bridge_state() {
+    [ -s "$CDN_BRIDGE_CONFIG" ] || [ -e "$CDN_BRIDGE_REMOVAL_FILE" ] ||
+        [ -L "$CDN_BRIDGE_REMOVAL_FILE" ]
+}
+
+is_shared_cdn_frontend() {
+    [ -f "$CDN_SHARED_FRONTEND_FILE" ] && [ ! -L "$CDN_SHARED_FRONTEND_FILE" ] &&
+        has_cdn_bridge_state
+}
+
+lock_standard_bridge() {
     lock_cdn_bridge
-    check_cdn_bridge_state
+    if ! is_shared_cdn_frontend; then
+        check_cdn_bridge_state
+    fi
 }
 
 select_bridge_type() {
@@ -1389,11 +1434,12 @@ select_bridge_type() {
 
     case "$choice" in
         1)
-            lock_legacy_cdn_bridge
+            lock_standard_bridge
             log_entry
             setup_standard_bridge
             ;;
         2)
+            lock_cdn_bridge
             run_cdn_bridge setup
             exit $?
             ;;
@@ -1441,7 +1487,7 @@ validate_cdn_ip() {
 
 cdn_error() {
     local message="$1"
-    if [ "$BASHPID" != "$$" ]; then
+    if [ "$BASHPID" != "${CDN_RUN_PID:-$$}" ]; then
         printf '%s\n' "$message" >&2
         exit 1
     fi
@@ -1461,9 +1507,13 @@ prepare_error_log() {
 }
 
 check_cdn_bridge_https_port() {
-    local listeners
-    listeners=$(ss -H -ltn 'sport = :443') || cdn_error "Failed to check bridge port 443"
-    [ -z "$listeners" ] || cdn_error "Bridge port 443 is already in use"
+    local shared="${1:-false}"
+    local listeners port=443
+    if [ "$shared" = true ] || is_shared_cdn_frontend; then
+        port="$CDN_LOCAL_HTTPS_PORT"
+    fi
+    listeners=$(ss -H -ltn "sport = :$port") || cdn_error "Failed to check bridge port $port"
+    [ -z "$listeners" ] || cdn_error "Bridge port $port is already in use"
 }
 
 #==================
@@ -1532,12 +1582,12 @@ input_cdn_panel_url() {
 }
 
 input_cdn_api_token() {
-    read_cdn_input API_TOKEN "API token (e.g., eyJhbGciOi...): "
+    read_cdn_input API_TOKEN "API token (e.g., eyJhbGciOi...): " "$CYAN" true
     while [[ -z "$API_TOKEN" ]]; do
         echo
         echo -e "${RED}${CROSS}${NC} API token cannot be empty!"
         echo
-        read_cdn_input API_TOKEN "API token (e.g., eyJhbGciOi...): "
+        read_cdn_input API_TOKEN "API token (e.g., eyJhbGciOi...): " "$CYAN" true
     done
 }
 
@@ -1633,7 +1683,7 @@ configure_bridge_firewall() {
     local status rules panel_rule
     status=$(LC_ALL=C ufw status) || cdn_error "Failed to check UFW"
     rules=$(LC_ALL=C ufw show added) || cdn_error "Failed to read UFW rules"
-    if ! grep -Eq '^ufw allow 443/tcp([[:space:]]|$)' <<< "$rules"; then
+    if ! is_shared_cdn_frontend && ! grep -Eq '^ufw allow 443/tcp([[:space:]]|$)' <<< "$rules"; then
         touch "$CDN_BRIDGE_DIR/https-ufw.owned" && ufw allow 443/tcp comment 'HTTPS' >&2 ||
             cdn_error "Failed to allow the bridge HTTPS port"
     fi
@@ -1643,7 +1693,7 @@ configure_bridge_firewall() {
             ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Bridge XHTTP YA CDN panel' >&2 ||
             cdn_error "Failed to allow the panel IP"
     fi
-    if [[ "$status" != 'Status: active'* ]]; then
+    if ! is_shared_cdn_frontend && [[ "$status" != 'Status: active'* ]]; then
         local ssh_ports ssh_port owned_ports
         ssh_ports=$(read_cdn_ssh_ports) && [ -n "$ssh_ports" ] || cdn_error "Could not determine the SSH ports for UFW"
         owned_ports=$(read_state "$CDN_BRIDGE_DIR/ssh-ufw.owned") || cdn_error "Failed to read the bridge SSH firewall state"
@@ -1689,18 +1739,23 @@ check_exit_setup_state() {
     local dir="$CDN_BRIDGE_DIR/nodes/$NODE_DOMAIN"
 
     [ "$NODE_IP" != "$BRIDGE_IP" ] || cdn_error "The bridge and exit must have different IP addresses"
+    if [ -f "$NODES_FILE" ] &&
+        awk -F: -v domain="cdn.$NODE_DOMAIN" 'tolower($1) == tolower(domain) { found = 1 } END { exit !found }' "$NODES_FILE"; then
+        cdn_error "The SNI cdn.$NODE_DOMAIN is already used by a Standard node"
+    fi
     [ ! -f "$dir/removing" ] && [ ! -f "$dir/direct-restored" ] && [ ! -f "$dir/removal-pending" ] ||
         cdn_error "Finish removing this node before adding it again"
     [ ! -f "$dir/active" ] || cdn_error "Node domain $NODE_DOMAIN is already configured"
 }
 
 input_bridge_settings() {
+    local shared="$1"
     local response
     [ ! -e /opt/remnanode/docker-compose.yml ] && [ ! -e /opt/remnanode/.env-node ] &&
         [ ! -e /opt/remnanode/nginx.conf ] &&
         [ ! -e "$CDN_RENEWAL_HOOK" ] ||
         cdn_error "An existing Remnawave node or renewal hook is already configured on this server"
-    check_cdn_bridge_https_port
+    check_cdn_bridge_https_port "$shared"
     input_cdn_panel_url
     read_cdn_input PANEL_IP "Panel IP address: "
     validate_cdn_ip "$PANEL_IP" || cdn_error "Invalid panel IP"
@@ -1713,6 +1768,11 @@ input_bridge_settings() {
     check_exit_setup_state
 
     rm -f -- "$CDN_BRIDGE_REMOVAL_FILE" || cdn_error "Failed to clear the previous bridge removal state"
+    if [ "$shared" = true ]; then
+        touch "$CDN_SHARED_FRONTEND_FILE" || cdn_error "Failed to save the shared frontend mode"
+    else
+        rm -f -- "$CDN_SHARED_FRONTEND_FILE" || cdn_error "Failed to clear the shared frontend mode"
+    fi
     save_cdn_credentials || cdn_error "Failed to save bridge credentials"
 }
 
@@ -2076,6 +2136,15 @@ list_routes() (
 generate_bridge_nginx() {
     local routes="$1"
     local route_rows domain port
+    local listen="443 ssl"
+    if is_shared_cdn_frontend; then
+        listen="127.0.0.1:$CDN_LOCAL_HTTPS_PORT ssl proxy_protocol"
+        cat <<'EOF' || return 1
+set_real_ip_from 127.0.0.1;
+real_ip_header proxy_protocol;
+
+EOF
+    fi
     route_rows=$(jq -er 'select(type == "array" and length > 0) | .[] | [.domain,.port] | @tsv' <<< "$routes") ||
         return 1
 
@@ -2089,7 +2158,7 @@ EOF
     while IFS=$'\t' read -r domain port; do
         cat <<EOF || return 1
 server {
-    listen 443 ssl;
+    listen $listen;
     http2 on;
     server_name cdn.$domain;
 
@@ -2931,6 +3000,15 @@ setup_exit() {
     fi
     wait_for_inbound "$(read_state "$CDN_BRIDGE_DIR/bridge-node")" "$bridge_inbound" ||
         cdn_error "The panel cannot reach the bridge inbound"
+    if is_shared_cdn_frontend; then
+        if ! cmp -s "$HAPROXY_CONFIG" <(generate_haproxy_config "$NODES_FILE" false true) ||
+            ! systemctl is-active --quiet haproxy; then
+            publish_nodes false "$NODES_FILE" true
+        else
+            echo -e "${GRAY}  ${ARROW}${NC} Reloading HAProxy"
+            reload_haproxy || cdn_error "Failed to reload HAProxy"
+        fi
+    fi
     echo -e "${GRAY}  ${ARROW}${NC} Checking Nginx HTTPS and XHTTP listeners"
     check_bridge_routes "$routes" || cdn_error "The bridge XHTTP check failed"
     rm -f -- "$CDN_BRIDGE_DIR/nginx.pending" || cdn_error "Failed to confirm the Nginx update"
@@ -3180,7 +3258,7 @@ remove_cdn_node() {
     echo
     [[ "$selection" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$selection" -lt "$i" ] || cdn_error "Invalid selection"
     dir="${directories[$((selection - 1))]}"
-    if [ "${#directories[@]}" -eq 1 ]; then
+    if [ "${#directories[@]}" -eq 1 ] && { ! is_shared_cdn_frontend || [ ! -s "$NODES_FILE" ]; }; then
         echo -e "${YELLOW}${WARNING}${NC} This will restore direct CDN access for ${dir##*/} and remove the bridge"
     else
         echo -e "${YELLOW}${WARNING}${NC} This will restore direct CDN access for ${dir##*/} and remove its bridge route"
@@ -3308,8 +3386,30 @@ remove_staged_bridge_state() {
         \( -regex "$CDN_BRIDGE_DIR/$CDN_BRIDGE_STAGING_PATTERN" -o -name '.bridge.conf.??????' \) -delete
 }
 
+remove_shared_cdn_frontend() {
+    detect_bridge_state
+    if [ "$BRIDGE_STATE" = absent ]; then
+        return 0
+    fi
+    if [ ! -s "$NODES_FILE" ]; then
+        _remove_bridge_services false
+        return
+    fi
+
+    echo -e "${CYAN}${INFO}${NC} Updating HAProxy..."
+    publish_nodes false "$NODES_FILE" false
+    echo -e "${GREEN}${CHECK}${NC} HAProxy updated"
+    echo
+}
+
 remove_bridge_services() {
     local profile hosts file dir conflict
+    local title="Removing bridge"
+    local result="Bridge removed"
+    if is_shared_cdn_frontend && [ -s "$NODES_FILE" ]; then
+        title="Removing Yandex CDN"
+        result="Yandex CDN removed"
+    fi
     profile=$(read_panel_object_id /api/config-profiles "$CDN_BRIDGE_DIR/bridge-profile") ||
         cdn_error "Failed to read the bridge profile"
     if [ -n "$profile" ]; then
@@ -3321,8 +3421,10 @@ remove_bridge_services() {
             error_bound_host "$conflict" "bridge profile"
         fi
     fi
-    echo -e "${GREEN}Removing bridge${NC}"
-    echo -e "${GREEN}===============${NC}"
+    echo -e "${GREEN}$title${NC}"
+    local separator
+    printf -v separator '%*s' "${#title}" ''
+    echo -e "${GREEN}${separator// /=}${NC}"
     echo
     touch "$CDN_BRIDGE_REMOVAL_FILE" || cdn_error "Failed to save the bridge removal state"
     for dir in "$CDN_BRIDGE_DIR"/nodes/*; do
@@ -3335,6 +3437,9 @@ remove_bridge_services() {
         delete_object /api/internal-squads "$CDN_BRIDGE_DIR/backend-squad" ||
         cdn_error "Failed to remove objects created by the bridge"
 
+    if is_shared_cdn_frontend; then
+        remove_shared_cdn_frontend
+    fi
     echo -e "${CYAN}${INFO}${NC} Cleaning up files..."
     echo -e "${GRAY}  ${ARROW}${NC} Removing bridge files"
     if [ -f "$CDN_BRIDGE_DIR/containers.owned" ]; then
@@ -3361,11 +3466,12 @@ remove_bridge_services() {
         "$CDN_BRIDGE_DIR/renewal.owned" "$CDN_BRIDGE_DIR/errors.log" ||
         cdn_error "Failed to remove bridge state"
     remove_staged_bridge_state || cdn_error "Failed to remove staged bridge state"
-    rm -f -- "$CDN_BRIDGE_CONFIG" "$CDN_BRIDGE_REMOVAL_FILE" || cdn_error "Failed to clear the bridge removal state"
+    rm -f -- "$CDN_BRIDGE_CONFIG" "$CDN_BRIDGE_REMOVAL_FILE" "$CDN_SHARED_FRONTEND_FILE" ||
+        cdn_error "Failed to clear the bridge removal state"
     echo -e "${GREEN}${CHECK}${NC} Files removed"
     echo
     echo -e "${PURPLE}=================${NC}"
-    echo -e "${GREEN}${CHECK}${NC} Bridge removed"
+    echo -e "${GREEN}${CHECK}${NC} $result"
     echo -e "${PURPLE}=================${NC}"
     echo
 }
@@ -3410,6 +3516,7 @@ find_cdn_bridge_state() {
     find "$CDN_BRIDGE_DIR" -regextype posix-extended -mindepth 1 ! \( \
         -type d -path "$CDN_BRIDGE_DIR/nodes" -o \
         -type f \( -path "$CDN_BRIDGE_REMOVAL_FILE" -o -path "$CDN_BRIDGE_DIR/lock" -o \
+        -path "$CDN_SHARED_FRONTEND_FILE" -o \
         -path "$CDN_BRIDGE_DIR/.command-output.??????" -o -path "$CDN_BRIDGE_DIR/errors.log" -o \
         -regex "$CDN_BRIDGE_DIR/$CDN_BRIDGE_STAGING_PATTERN" -o \
         -path "$CDN_BRIDGE_DIR/.bridge.conf.??????" -o \( -path "$CDN_BRIDGE_CONFIG" -size 0 \) \) \
@@ -3427,7 +3534,8 @@ finish_interrupted_bridge_removal() {
     done
     [ -z "$remaining_state" ] || cdn_error "Bridge credentials are missing. Restore $CDN_BRIDGE_CONFIG before retrying removal"
     remove_staged_bridge_state || cdn_error "Failed to remove staged bridge state"
-    rm -f -- "$CDN_BRIDGE_REMOVAL_FILE" || cdn_error "Failed to clear the bridge removal state"
+    rm -f -- "$CDN_BRIDGE_REMOVAL_FILE" "$CDN_SHARED_FRONTEND_FILE" ||
+        cdn_error "Failed to clear the bridge removal state"
     echo
     echo -e "${GREEN}${CHECK}${NC} Bridge removal completed"
     echo
@@ -3440,7 +3548,7 @@ setup_cdn_bridge() {
     echo -e "${PURPLE}=============${NC}"
     echo
 
-    input_bridge_settings
+    input_bridge_settings "$1"
     install_cdn_bridge
 }
 
@@ -3458,11 +3566,19 @@ check_cdn_bridge_state() {
 
 run_cdn_bridge() {
     local mode="$1"
-    if [ -e "$STATE_FILE" ] || [ -e "$NODES_FILE" ] || [ -e "$PENDING_NODES" ]; then
-        error "Both bridge types have saved state on this server"
+    local attach="${2:-false}"
+    local CDN_RUN_PID="$BASHPID"
+    if [ "$attach" = true ]; then
+        detect_bridge_state
+        if [ "$BRIDGE_STATE" != installed ] || [ ! -f "$NODES_FILE" ] ||
+            [ -e "$STATE_FILE" ] || [ -e "$PENDING_NODES" ]; then
+            error "Finish the Standard bridge operation before adding a Yandex CDN node"
+        fi
+    elif ! is_shared_cdn_frontend &&
+        { [ -e "$STATE_FILE" ] || [ -e "$NODES_FILE" ] || [ -e "$PENDING_NODES" ]; }; then
+        error "Standalone Yandex CDN and HAProxy state both exist. Check the bridge setup"
     fi
 
-    lock_cdn_bridge
     mkdir -p "$CDN_BRIDGE_DIR/nodes" 2>/dev/null || cdn_error "Failed to create bridge directory"
 
     if [ -L "$CDN_BRIDGE_CONFIG" ] || { [ -e "$CDN_BRIDGE_CONFIG" ] && [ ! -f "$CDN_BRIDGE_CONFIG" ]; }; then
@@ -3481,7 +3597,7 @@ run_cdn_bridge() {
         check_cdn_bridge_state
         [ "$mode" = setup ] || cdn_error "Bridge configuration not found"
     else
-        [ "$mode" = manage ] || cdn_error "The Yandex CDN bridge is already configured"
+        [ "$mode" != setup ] || cdn_error "The Yandex CDN bridge is already configured"
     fi
 
     prepare_error_log
@@ -3490,10 +3606,25 @@ run_cdn_bridge() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    if [ "$mode" = setup ]; then
-        setup_cdn_bridge
-        return
-    fi
+    case "$mode" in
+        setup)
+            setup_cdn_bridge "$attach"
+            return
+            ;;
+        add)
+            add_cdn_node
+            return
+            ;;
+        remove-node)
+            remove_cdn_node
+            return
+            ;;
+        remove-bridge)
+            load_cdn_credentials
+            remove_cdn_bridge
+            return
+            ;;
+    esac
 
     local choice confirm
     show_cdn_menu
@@ -3533,6 +3664,56 @@ run_cdn_bridge() {
     esac
 }
 
+#==========================
+# BRIDGE MANAGEMENT MENU
+#==========================
+
+select_bridge_node_type() {
+    local choice
+    echo
+    echo -e "${CYAN}Select node type:${NC}"
+    echo
+    echo -e "${GREEN}1.${NC} Standard node"
+    echo -e "${GREEN}2.${NC} Yandex CDN node"
+    echo -e "${YELLOW}3.${NC} Exit"
+    echo
+    read_input choice "Enter your choice: "
+
+    case "$choice" in
+        1)
+            BRIDGE_NODE_TYPE=standard
+            ;;
+        2)
+            BRIDGE_NODE_TYPE=cdn
+            ;;
+        3)
+            echo
+            echo -e "${YELLOW}${WARNING}${NC} Exiting..."
+            echo
+            return 1
+            ;;
+        *)
+            echo
+            error "Invalid option. Please select an option from the menu."
+            ;;
+    esac
+}
+
+remove_all_bridge_nodes() {
+    if is_shared_cdn_frontend; then
+        recover_pending_nodes
+        touch "$FULL_BRIDGE_REMOVAL_FILE" || error "Failed to save the full bridge removal state"
+        (run_cdn_bridge remove-bridge) || return "$?"
+        if has_cdn_bridge_state; then
+            rm -f -- "$FULL_BRIDGE_REMOVAL_FILE" || error "Failed to clear the cancelled bridge removal state"
+            return 0
+        fi
+    fi
+    detect_bridge_state
+    [ "$BRIDGE_STATE" != absent ] || return 0
+    remove_bridge
+}
+
 #==================
 # MAIN ENTRY POINT
 #==================
@@ -3547,15 +3728,26 @@ main() {
     flock -n "$lock_fd" || error "Another bridge operation is running"
     exec < /dev/tty || error "No interactive terminal available"
 
-    if [ -s "$CDN_BRIDGE_CONFIG" ] || [ -e "$CDN_BRIDGE_REMOVAL_FILE" ] ||
-        [ -L "$CDN_BRIDGE_REMOVAL_FILE" ]; then
-        run_cdn_bridge manage
-        exit $?
+    if has_cdn_bridge_state; then
+        if [ ! -f "$FULL_BRIDGE_REMOVAL_FILE" ] &&
+            { ! is_shared_cdn_frontend || [ -e "$CDN_BRIDGE_REMOVAL_FILE" ] || [ -L "$CDN_BRIDGE_REMOVAL_FILE" ]; }; then
+            lock_cdn_bridge
+            run_cdn_bridge manage
+            exit $?
+        fi
+    else
+        check_cdn_bridge_state
     fi
-    check_cdn_bridge_state
 
     check_os
     detect_bridge_state
+    if [ -f "$FULL_BRIDGE_REMOVAL_FILE" ]; then
+        [[ "$BRIDGE_STATE" = installed || "$BRIDGE_STATE" = removing ]] ||
+            error "Cannot verify ownership of HAProxy for bridge removal"
+        BRIDGE_STATE=removing
+    elif is_shared_cdn_frontend && [ "$BRIDGE_STATE" != installed ]; then
+        error "Cannot verify ownership of the shared HAProxy configuration"
+    fi
     if [ "$BRIDGE_STATE" = absent ]; then
         select_bridge_type
         return
@@ -3569,27 +3761,57 @@ main() {
         case $SETUP_TYPE in
             1)
                 [ "$BRIDGE_STATE" = installed ] || error "Bridge removal is pending"
-                lock_legacy_cdn_bridge
-                add_node
+                lock_standard_bridge
+                select_bridge_node_type || return 0
+                if [ "$BRIDGE_NODE_TYPE" = standard ]; then
+                    add_node
+                elif is_shared_cdn_frontend; then
+                    recover_pending_nodes
+                    (run_cdn_bridge add)
+                else
+                    (run_cdn_bridge setup true)
+                fi
+                return "$?"
                 ;;
             2)
                 [ "$BRIDGE_STATE" = installed ] || error "Bridge removal is pending"
-                lock_legacy_cdn_bridge
-                remove_node
+                lock_standard_bridge
+                BRIDGE_NODE_TYPE=standard
+                if is_shared_cdn_frontend; then
+                    if [ -s "$NODES_FILE" ]; then
+                        select_bridge_node_type || return 0
+                    else
+                        BRIDGE_NODE_TYPE=cdn
+                    fi
+                fi
+                if [ "$BRIDGE_NODE_TYPE" = cdn ]; then
+                    recover_pending_nodes
+                    (run_cdn_bridge remove-node)
+                else
+                    remove_node
+                fi
+                return "$?"
                 ;;
             3)
                 echo
-                echo -e "${YELLOW}${WARNING}${NC} This will restore all node hosts in the panel and remove HAProxy."
-                echo
-                read_input confirm "Are you sure? (y/n): " "$YELLOW"
-                echo
-                if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
-                    echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
+                if [ ! -f "$FULL_BRIDGE_REMOVAL_FILE" ]; then
+                    local removal_message="This will restore all node hosts in the panel and remove HAProxy."
+                    if is_shared_cdn_frontend; then
+                        removal_message="This will restore direct access to all nodes and remove the bridge."
+                    fi
+                    echo -e "${YELLOW}${WARNING}${NC} $removal_message"
                     echo
-                    exit 0
+                    read_input confirm "Are you sure? (y/n): " "$YELLOW"
+                    echo
+                    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+                        echo -e "${YELLOW}${WARNING}${NC} Removal cancelled"
+                        echo
+                        exit 0
+                    fi
                 fi
-                lock_legacy_cdn_bridge
-                remove_bridge
+                lock_standard_bridge
+                remove_all_bridge_nodes
+                return "$?"
                 ;;
             4)
                 echo
@@ -3608,7 +3830,7 @@ main() {
         case $SETUP_TYPE in
             1)
                 [ "$BRIDGE_STATE" = installing ] || error "Cannot verify ownership of HAProxy"
-                lock_legacy_cdn_bridge
+                lock_standard_bridge
                 setup_standard_bridge
                 ;;
             2)
@@ -3628,4 +3850,4 @@ main() {
 }
 
 main "$@"
-exit 0
+exit "$?"
