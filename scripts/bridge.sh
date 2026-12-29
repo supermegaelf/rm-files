@@ -3081,10 +3081,11 @@ confirm_cdn_relay_origin() {
     local origin_ip="$2"
     local confirm
 
-    echo -e "${CYAN}Wait 15 minutes after saving the origin change. Verify that Yandex CDN uses $origin_ip.${NC}"
-    echo -e "${CYAN}Test an authenticated XHTTP client through $origin_sni.${NC}"
+    echo -e "${YELLOW}${WARNING}${NC} Action required"
     echo
-    read_input confirm "Has the origin change propagated, and does the client work? (y/n): " "$YELLOW"
+    echo -e "${CYAN}Change the Yandex CDN origin IP for $origin_sni to $origin_ip${NC}"
+    echo
+    read_input confirm "Does XHTTP work through the new origin? (y/n): " "$YELLOW"
     echo
     [[ "$confirm" = y || "$confirm" = Y ]]
 }
@@ -3180,10 +3181,6 @@ setup_cdn_relay() {
     fi
     if [[ "$phase" = prepared || "$phase" = switching || "$phase" = restoring ]]; then
         save_cdn_relay_phase "$origin_sni" switching
-        echo -e "${YELLOW}${WARNING}${NC} Action required"
-        echo
-        echo -e "${CYAN}In Yandex CDN, set the origin for $origin_sni to $BRIDGE_IP using HTTPS and origin SNI $origin_sni.${NC}"
-        echo
         confirm_cdn_relay_origin "$origin_sni" "$BRIDGE_IP" ||
             error "CDN origin verification is pending. Run Add node to continue"
         save_cdn_relay_phase "$origin_sni" origin-ready
@@ -3240,10 +3237,6 @@ confirm_cdn_relay_removal() {
     echo -e "${GREEN}${CHECK}${NC} Direct XHTTP path verified"
     echo
 
-    echo -e "${YELLOW}${WARNING}${NC} Action required"
-    echo
-    echo -e "${CYAN}Change the Yandex CDN origin IP for $origin_sni to $node_ip.${NC}"
-    echo
     if ! confirm_cdn_relay_origin "$origin_sni" "$node_ip"; then
         echo -e "${YELLOW}${WARNING}${NC} Direct origin verification is pending. The HAProxy route is still configured."
         echo
