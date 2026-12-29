@@ -3109,9 +3109,9 @@ setup_cdn_relay() {
     local record records="" phase confirm
 
     echo
-    echo -e "${PURPLE}===================${NC}"
+    echo -e "${PURPLE}====================${NC}"
     echo -e "${WHITE}Add Yandex CDN Node${NC}"
-    echo -e "${PURPLE}===================${NC}"
+    echo -e "${PURPLE}====================${NC}"
     echo
 
     if [ "$setup" = false ]; then
@@ -3202,10 +3202,6 @@ setup_cdn_relay() {
     echo
 
     phase=$(read_cdn_relay_phase "$origin_sni") || error "Invalid Yandex CDN route state"
-    if [ "$phase" = restoring ]; then
-        echo -e "${YELLOW}${WARNING}${NC} Removal was interrupted. Verify the bridge origin before restricting node access again."
-        echo
-    fi
     if [[ "$phase" = prepared || "$phase" = switching || "$phase" = restoring ]]; then
         save_cdn_relay_phase "$origin_sni" switching
         confirm_cdn_relay_origin "$origin_sni" "$BRIDGE_IP" ||
@@ -3231,9 +3227,9 @@ setup_cdn_relay() {
         echo
     fi
 
-    echo -e "${PURPLE}=====================${NC}"
+    echo -e "${PURPLE}========================${NC}"
     echo -e "${GREEN}${CHECK}${NC} Yandex CDN node added"
-    echo -e "${PURPLE}=====================${NC}"
+    echo -e "${PURPLE}========================${NC}"
     echo
 }
 
