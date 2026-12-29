@@ -3273,9 +3273,9 @@ remove_cdn_relay_node() {
     local -a nodes=()
 
     echo
-    echo -e "${PURPLE}======================${NC}"
+    echo -e "${PURPLE}=======================${NC}"
     echo -e "${WHITE}Remove Yandex CDN Node${NC}"
-    echo -e "${PURPLE}======================${NC}"
+    echo -e "${PURPLE}=======================${NC}"
     echo
     recover_pending_nodes
     has_bridge_nodes cdn || error "No Yandex CDN nodes configured"
@@ -3321,7 +3321,12 @@ remove_cdn_relay_node() {
     stage_nodes "$records"
     publish_nodes
     rm -f -- "$CDN_RELAY_PHASE_DIR/${domain,,}" || error "Failed to clear Yandex CDN route state"
+    echo -e "${GREEN}${CHECK}${NC} HAProxy updated"
+    echo
+
+    echo -e "${PURPLE}==========================${NC}"
     echo -e "${GREEN}${CHECK}${NC} Yandex CDN node removed"
+    echo -e "${PURPLE}==========================${NC}"
     echo
 }
 
