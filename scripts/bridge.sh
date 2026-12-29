@@ -1086,8 +1086,7 @@ print_restrict_commands() {
     local node_ip=$2
     local bridge_ip=$3
 
-    echo -e "${CYAN}After refreshing the subscription and checking the connection through the bridge,${NC}"
-    echo -e "${CYAN}on \"${remark}\" node (${node_ip}), allow port 443 only from this bridge:${NC}"
+    echo -e "${CYAN}After confirming the bridge works, run these commands on \"${remark}\" (${node_ip}):${NC}"
     echo
     echo -e "${WHITE}ufw allow from ${bridge_ip} to any port 443 proto tcp comment 'Bridge' &&${NC}"
     echo -e "${WHITE}ufw delete allow 443/tcp${NC}"
@@ -2540,7 +2539,7 @@ restore_exit() {
         echo
         print_node_command "$domain" "$ip"
         echo
-        read_cdn_input confirm "Is the previous node configuration restored? (y/n): " "$YELLOW"
+        read_cdn_input confirm "Is the node configuration restored? (y/n): " "$YELLOW"
         echo
         if [ "$can_cancel" = true ] && [[ "$confirm" = n || "$confirm" = N ]]; then
             rm -f -- "$dir/removing" || cdn_error "Failed to cancel node removal"
@@ -3215,7 +3214,7 @@ setup_cdn_relay() {
         echo
         print_node_command "$NODE_DOMAIN" "$NODE_IP" "$BRIDGE_IP"
         echo
-        read_input confirm "Is the node configured, and does the authenticated CDN client work? (y/n): " "$YELLOW"
+        read_input confirm "Node configured and XHTTP client working? (y/n): " "$YELLOW"
         echo
         [[ "$confirm" = y || "$confirm" = Y ]] || error "CDN setup is pending. Run Add node to continue"
 
@@ -3246,7 +3245,7 @@ confirm_cdn_relay_removal() {
     echo
     print_node_command "${origin_sni#cdn.}" "$node_ip"
     echo
-    read_input confirm "Is the original node configuration restored? (y/n): " "$YELLOW"
+    read_input confirm "Is the node configuration restored? (y/n): " "$YELLOW"
     echo
     if [[ "$confirm" != y && "$confirm" != Y ]]; then
         echo -e "${YELLOW}${WARNING}${NC} Node restoration is pending. The HAProxy route is still configured."
