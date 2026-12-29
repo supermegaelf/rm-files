@@ -881,7 +881,9 @@ generate_haproxy_config() {
     local nodes_file="$1"
     local legacy="${2:-false}"
     local shared="${3:-false}"
-    local node_domain node_ip backend_name
+    local origin_aliases="${4:-true}"
+    local node_domain node_ip backend_name origin_alias
+    local -A explicit_sni=()
     cat <<'EOF' || return 1
 global
     log /dev/log local0
@@ -903,12 +905,21 @@ EOF
 
     while IFS=: read -r node_domain _ || [ -n "$node_domain" ]; do
         node_domain=${node_domain#@}
+        explicit_sni[${node_domain,,}]=1
         backend_name="$node_domain"
         if [ "$legacy" = true ]; then
             backend_name=$(echo "$node_domain" | sed 's/[.-]/_/g')
         fi
         echo "    use_backend ${backend_name}_backend if { req.ssl_sni -i ${node_domain} }" || return 1
     done < "$nodes_file"
+    if [[ "$origin_aliases" = true && "$legacy" = false && "$shared" = false ]]; then
+        while IFS=: read -r node_domain _ || [ -n "$node_domain" ]; do
+            [[ "$node_domain" = @cdn.* ]] || continue
+            origin_alias=${node_domain#@cdn.}
+            validate_domain "$origin_alias" && [ -z "${explicit_sni[${origin_alias,,}]}" ] || continue
+            echo "    use_backend ${node_domain#@}_backend if { req.ssl_sni -i ${origin_alias} }" || return 1
+        done < "$nodes_file"
+    fi
     if [ "$shared" = true ]; then
         echo "    default_backend yandex_cdn_backend" || return 1
     fi
@@ -940,6 +951,7 @@ is_bridge_configuration() {
     fi
     [ -s "$file" ] || return 1
     cmp -s "$HAPROXY_CONFIG" <(generate_haproxy_config "$file") ||
+        cmp -s "$HAPROXY_CONFIG" <(generate_haproxy_config "$file" false false false) ||
         cmp -s "$HAPROXY_CONFIG" <(generate_haproxy_config "$file" true)
 }
 
@@ -1203,7 +1215,8 @@ add_node() {
     local domain node_ip bridge_ip existing=false conflicting_sni=
     while IFS=: read -r domain node_ip bridge_ip _ || [ -n "$domain" ]; do
         if [[ "$domain" = @cdn.* ]]; then
-            if [ "${domain,,}" = "@${NODE_DOMAIN,,}" ]; then
+            if [[ "${domain,,}" = "@${NODE_DOMAIN,,}" ||
+                ( "${domain,,}" = "@cdn.${NODE_DOMAIN,,}" && "$node_ip" != "$NODE_IP" ) ]]; then
                 echo
                 error "The SNI $NODE_DOMAIN is already used by a Yandex CDN node"
             fi
@@ -3092,7 +3105,7 @@ confirm_cdn_relay_origin() {
 
 setup_cdn_relay() {
     local setup="${1:-false}"
-    local origin_sni domain node_ip bridge_ip existing=false conflicting_sni=
+    local origin_sni domain node_ip bridge_ip route_sni existing=false conflicting_sni= conflicting_origin_sni=
     local record records="" phase confirm
 
     echo
@@ -3119,13 +3132,28 @@ setup_cdn_relay() {
             if [[ "$domain" != @cdn.* && "$node_ip" = "$NODE_IP" ]]; then
                 conflicting_sni=$domain
             fi
-            [[ "${domain,,}" = "${origin_sni,,}" || "${domain,,}" = "@${origin_sni,,}" ]] || continue
-            if [[ "$domain" != @cdn.* || "$node_ip" != "$NODE_IP" || "$bridge_ip" != "$BRIDGE_IP" ]]; then
-                echo
-                error "The SNI $origin_sni is already used by another bridge route"
+            route_sni=${domain#@}
+            route_sni=${route_sni,,}
+            if [ "$route_sni" = "${origin_sni,,}" ]; then
+                if [[ "$domain" != @cdn.* || "$node_ip" != "$NODE_IP" || "$bridge_ip" != "$BRIDGE_IP" ]]; then
+                    conflicting_origin_sni=$origin_sni
+                    break
+                fi
+                existing=true
+            elif [ "$node_ip" != "$NODE_IP" ]; then
+                if [ "$route_sni" = "${NODE_DOMAIN,,}" ]; then
+                    conflicting_origin_sni=$NODE_DOMAIN
+                    break
+                elif [[ "$domain" = @cdn.* && "${route_sni#cdn.}" = "${origin_sni,,}" ]]; then
+                    conflicting_origin_sni=$origin_sni
+                    break
+                fi
             fi
-            existing=true
         done < "$NODES_FILE"
+        if [ -n "$conflicting_origin_sni" ]; then
+            echo
+            error "The SNI $conflicting_origin_sni is already used by another bridge route"
+        fi
         if [[ "$existing" = false && -n "$conflicting_sni" ]]; then
             echo
             error "Node IP $NODE_IP is already configured for $conflicting_sni"
@@ -3157,8 +3185,7 @@ setup_cdn_relay() {
     fi
     record="@$origin_sni:$NODE_IP:$BRIDGE_IP"
     if [ "$existing" = true ]; then
-        echo -e "${GRAY}  ${ARROW}${NC} Route already configured, reloading HAProxy"
-        reload_haproxy || error "Failed to reload HAProxy"
+        publish_nodes false "$NODES_FILE"
     else
         if [ -e "$PENDING_NODES" ]; then
             [ "$(cat "$PENDING_NODES")" = "$record" ] || error "Retry setup with the pending Yandex CDN node"
